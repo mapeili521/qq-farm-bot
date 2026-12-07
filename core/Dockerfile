@@ -64,6 +64,8 @@ COPY web/package.json ./web/
 
 COPY core ./core
 COPY web ./web
+# session-host 的零依赖契约包（core/src/session/contract.js 会探测 ../packages/session-contract）
+COPY packages ./packages
 
 # 完整部署包（*-full.zip）已经带了构建好的 web/dist，
 # 这里直接复用，不再装前端依赖、也不再重新构建；
@@ -111,14 +113,18 @@ COPY --from=prod-deps /app/package.json ../package.json
 
 COPY --from=builder /app/core ./
 COPY --from=builder /app/web/dist ../web/dist
+# 会话契约包：session-host / 后端 IPC 共用（零依赖，无需安装）
+COPY --from=builder /app/packages ../packages/
 
-RUN mkdir -p data/logs && chmod -R 755 data
+# 在构建期确认关键启动源码进入镜像，避免上线后才因忽略规则崩溃。
+RUN node -e "for (const p of ['./src/runtime/runtime-engine', './src/session/host', './src/session/check-host', '../packages/session-contract']) require.resolve(p)" && \
+    mkdir -p data/logs data/session-host/logs && chmod -R 755 data
 
 VOLUME ["/app/core/data"]
 
 EXPOSE 3007 18000
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
-    CMD wget -q --spider http://localhost:3007/api/status || exit 1
+    CMD wget -q --spider http://127.0.0.1:3007/api/health || exit 1
 
 CMD ["node", "client.js"]

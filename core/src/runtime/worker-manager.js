@@ -1,7 +1,8 @@
 const { workerApiError, restoreWorkerError } = require('../utils/worker-api-error');
 const { createScheduler } = require('../services/scheduler');
 const { resourcePolicy, createResourceMonitor } = require('./resource-policy');
-const { createGatewayManager } = require('./gateway-manager');
+const { listHostedSessions, accountSessionKey, findAccountSession, stopHostedAccount } = require('../session/ipc');
+const { DEFAULT_API_TIMEOUT_MS, getApiTimeoutMs } = require('./worker-api-timeouts');
 
 /**
  * 创建 Worker 管理器
@@ -41,56 +42,106 @@ function createWorkerManager(deps) {
     const { PLUGIN_SYSTEM_ENABLED } = require('../plugins/feature-flag');
 
     const scheduler = createScheduler('worker_manager');
-    // 连接网关：开启后连接由独立子进程持有，重启 worker 不会掉线、不用重新抓码
-    const gatewayManager = createGatewayManager({ fork, log: (scope, message) => log('系统', `[${scope}] ${message}`) });
+    // session-host 托管模式：FARM_SESSION_SOCKET 存在时，游戏会话由独立宿主进程持有，
+    // 后端 worker 只附着到宿主会话；重启/替换后端不会断线。
+    const managed = !!(process.env && process.env.FARM_SESSION_SOCKET);
     const resourceMonitor = createResourceMonitor();
     const restartHistory = new Map();
     const credentialRefreshes = new Map();
+    const startReservations = new Map();
+    const accountOwner = account => String(account?.owner || '').trim() || String(account?.username || '').trim();
+
+    // Resolve ownership and quota from server stores on every check, including after async waits.
+    function assertAccountStartAllowed(account) {
+        const accounts = getAccounts()?.accounts || [];
+        const latest = accounts.find(row => String(row.id) === String(account?.id)) || account;
+        const owner = accountOwner(latest);
+        if (!owner || !deps.userStore) return latest;
+        const user = deps.userStore.getUserByName(owner);
+        if (!user) throw new Error('账号所属用户不存在，无法启动');
+        const occupied = new Set([...Object.keys(workers), ...startReservations.keys()]);
+        occupied.delete(String(latest.id));
+        let count = 0;
+        for (const id of occupied) {
+            const stored = accounts.find(row => String(row.id) === id);
+            const current = stored || startReservations.get(id)?.account || workers[id];
+            if (accountOwner(current) === owner) count++;
+        }
+        const quota = deps.userStore.checkAccountConcurrencyQuota(user, count);
+        if (!quota.ok) {
+            const error = new Error(quota.error);
+            error.code = 'ACCOUNT_CONCURRENCY_QUOTA';
+            throw error;
+        }
+        return latest;
+    }
+
+    function reserveStart(account) {
+        const latest = assertAccountStartAllowed(account);
+        const reservation = { account: latest };
+        startReservations.set(String(latest.id), reservation);
+        return reservation;
+    }
+
+    function releaseStart(account, reservation) {
+        if (startReservations.get(String(account.id)) === reservation) startReservations.delete(String(account.id));
+    }
+
+    function reportStartError(account, error) {
+        log('系统', `账号 ${account.name || account.id} 启动被阻止: ${error.message}`, {
+            accountId: String(account.id), accountName: account.name, event: 'start_blocked'
+        });
+    }
     const permitQueue = [];
     const activePermits = new Map();
     let workerGeneration = 0;
+    const diagnosticMethods = new Set(['getBag', 'getFriends', 'getFriendOptions', 'clearFriendsCache',
+        'getMemoryDiagnostics', 'getRuntimeStatus', 'getStatus', 'getIllustratedList', 'getCollectionsSnapshot',
+        'ranchAction', 'ranchStatus', 'ranchResource', 'getSweetPotatoActivity', 'operateSweetPotato',
+        'fetchSharerLevels', 'applyFriendInvites']);
+    const apiCallDiagnostics = { completed: 0, ok: 0, error: 0, timeout: 0, cancelled: 0,
+        totalMs: 0, maxMs: 0, lateResponses: 0 };
+    const recentApiCalls = [];
+    function recordApiCall(pending, outcome) {
+        if (!pending || pending.diagnosticsRecorded) return;
+        pending.diagnosticsRecorded = true;
+        const durationMs = Math.max(0, Date.now() - (Number(pending.startedAt) || Date.now()));
+        apiCallDiagnostics.completed++;
+        apiCallDiagnostics[outcome]++;
+        apiCallDiagnostics.totalMs += durationMs;
+        apiCallDiagnostics.maxMs = Math.max(apiCallDiagnostics.maxMs, durationMs);
+        if (outcome !== 'ok' || durationMs >= 1000) {
+            recentApiCalls.push({ method: pending.diagnosticMethod || 'other', outcome, durationMs, at: Date.now() });
+            if (recentApiCalls.length > 32) recentApiCalls.shift();
+        }
+    }
+    function getDiagnosticState() {
+        const now = Date.now();
+        const age = at => Number.isFinite(at) ? Math.max(0, now - at) : null;
+        let pendingCount = 0;
+        const pendingCalls = [];
+        for (const worker of Object.values(workers)) {
+            pendingCount += worker.requests?.size || 0;
+            for (const pending of worker.requests?.values() || []) {
+                pendingCalls.push({ method: pending.diagnosticMethod || 'other', ageMs: age(pending.startedAt),
+                    timeoutMs: pending.timeoutMs ?? null });
+                pendingCalls.sort((a, b) => (b.ageMs || 0) - (a.ageMs || 0));
+                if (pendingCalls.length > 32) pendingCalls.length = 32;
+            }
+        }
+        pendingCalls.sort((a, b) => (b.ageMs || 0) - (a.ageMs || 0));
+        return {
+            mode: threadMode ? 'thread' : 'process', managed,
+            caches: { restartHistoryAccounts: restartHistory.size, credentialRefreshes: credentialRefreshes.size },
+            permits: { active: activePermits.size, queued: permitQueue.length,
+                oldestQueuedMs: permitQueue.length ? permitQueue.reduce((max, row) => Math.max(max, age(row.requestedAt) || 0), 0) : null,
+                oldestActiveMs: activePermits.size ? [...activePermits.values()].reduce((max, row) => Math.max(max, age(row.grantedAt) || 0), 0) : null },
+            calls: { ...apiCallDiagnostics, pending: pendingCount, pendingCalls: pendingCalls.slice(0, 32),
+                truncatedPending: Math.max(0, pendingCount - 32), recent: recentApiCalls.map(row => ({ ...row })) },
+        };
+    }
     const WATCHDOG_PING_MS = 30000;
     const WATCHDOG_TIMEOUT_MS = 180000;
-    const DEFAULT_API_TIMEOUT_MS = 10000;
-    // 按方法名的超时覆盖。萌宠日记单次操作要串行多次 RPC（读组 → 校验 → 操作 → 重读快照），
-    // 10 秒默认值会误判超时，取值与上游一致。
-    const METHOD_TIMEOUT_MS = {
-        // 背包是纯读操作，但会让路/排在自动化连续发车的网关队列后面，10 秒默认值容易误判超时。
-        getBag: 30000,
-        getBagSeeds: 30000,
-        // Milk tea mutations validate and refresh through multiple sequential RPCs.
-        getMilkTea: 90000,
-        operateMilkTea: 180000,
-        milkTeaRecords: 90000,
-        getPetDiary: 90000,
-        operatePetDiary: 180000,
-        // 牧歌初启一次操作 = 读快照 → 提交 → 再读快照，10 秒默认值会误判超时。
-        getMugeActivity: 90000,
-        operateMugeActivity: 180000,
-        getPetDiaryRecords: 30000,
-        getPetDiaryFriend: 30000,
-        ranchResource: 120000,
-        ranchStatus: 120000,
-        ranchConnect: 120000,
-        ranchDisconnect: 120000,
-        ranchAction: 120000,
-        // 读接口在好友/背包/商店数据量大时会长时间排队：抓包里 SyncAll 单次请求 10.7KB、
-        // 回包 51KB，10~30 秒默认值容易把正常慢读误判成超时。
-        syncFriendsFromGids: 120000,
-        getFriends: 60000,
-        batchGetFriendDogInfo: 90000,
-        fetchFriendsDogInfo: 120000,
-        getFriendLands: 90000,
-        getInteractRecords: 60000,
-        getProtectLogs: 45000,
-        getBagTab: 30000,
-        getShopInfo: 60000,
-        getActivityDiscoverySnapshot: 60000,
-        getActivityGroupSnapshot: 60000,
-        getLands: 45000,
-        getIllustratedList: 45000,
-        getCollectionsSnapshot: 45000,
-    };
     const WATCHDOG_MAX_RESTARTS = 3;
     // 微信账号下线提醒的延迟确认窗口：自动刷新 Code（含重启 Worker）实测约需 10 秒上下，
     // 窗口内恢复在线则撤销提醒，避免"刚推送下线提醒就自动刷新成功"的误报
@@ -108,6 +159,7 @@ function createWorkerManager(deps) {
             const request = permitQueue.shift();
             const wrk = workers[request.accountId];
             if (!wrk || wrk.process !== request.proc || wrk.stopping) continue;
+            request.grantedAt = Date.now();
             activePermits.set(request.token, request);
             try { request.proc.send({ type: 'task_permit_granted', token: request.token }); } catch {
                 activePermits.delete(request.token);
@@ -137,10 +189,12 @@ function createWorkerManager(deps) {
 
     function retireWorker(accountId, wrk, reason = 'Worker exited') {
         if (!wrk) return;
+        cancelPendingOfflineReminder(accountId, wrk);
         releaseWorkerPermits(accountId, wrk);
         if (wrk.requests) {
             for (const [reqId, pending] of wrk.requests.entries()) {
                 scheduler.clear(`api_timeout_${accountId}_${wrk.generation}_${reqId}`);
+                recordApiCall(pending, 'cancelled');
                 try { pending.reject(new Error(reason)); } catch { }
             }
             wrk.requests.clear();
@@ -169,8 +223,17 @@ function createWorkerManager(deps) {
 
     function isWorkerConnected(accountId) {
         const current = workers[accountId];
-        if (!current || current.stopping) return false;
-        return !current.disconnectedSince;
+        if (!current || current.stopping) return null;
+        const connected = current.status?.connection?.connected;
+        return typeof connected === 'boolean' ? connected : null;
+    }
+
+    function cancelPendingOfflineReminder(accountId, wrk) {
+        const pending = wrk?.pendingOfflineReminder;
+        if (!pending) return false;
+        wrk.pendingOfflineReminder = null;
+        scheduler.clear(pending.timerKey);
+        return true;
     }
 
     function notifyAbnormalOffline(accountId, wrk, reason, action, message) {
@@ -178,20 +241,52 @@ function createWorkerManager(deps) {
         wrk.offlineReminderTriggered = true;
         const normalizedReason = cleanText(reason) || 'unknown';
         const offlineMs = wrk.disconnectedSince ? Date.now() - wrk.disconnectedSince : 0;
+        const isWechat = resolveAccountPlatform(accountId, wrk) === 'wx';
+        // Keep the event identity beyond confirmation: link generation can outlive recovery
+        // and another drop on this same worker must not revive the earlier delivery.
+        const reminderEvent = {};
+        wrk.offlineReminderEvent = reminderEvent;
+        const isReminderCurrent = () => isCurrentWorker(accountId, wrk) && !wrk.stopping
+            && wrk.offlineReminderTriggered && wrk.offlineReminderEvent === reminderEvent;
+        const canSend = async () => {
+            if (!isReminderCurrent()) return false;
+            try {
+                const status = await callWorkerApi(accountId, 'getRuntimeStatus', { _timeoutMs: 5000 });
+                if (!isReminderCurrent()) return false;
+                const connected = status?.connection?.connected;
+                if (connected === false) return true;
+                // Fresh online/unknown results invalidate delivery, never fall back to cache.
+                wrk.offlineReminderTriggered = false;
+                if (connected === true) {
+                    wrk.status = normalizeStatusForPanel({ ...wrk.status,
+                        connection: { ...wrk.status?.connection, connected: true } }, accountId, wrk.name);
+                    wrk.disconnectedSince = 0;
+                }
+            } catch {
+                if (isReminderCurrent()) wrk.offlineReminderTriggered = false;
+            }
+            return false;
+        };
 
         const sendReminder = () => {
             if (!isCurrentWorker(accountId, wrk)) return;
-            triggerOfflineReminder({
+            const delivery = triggerOfflineReminder({
                 accountId,
                 accountName: wrk.name,
                 username: wrk.username,
                 reason: normalizedReason,
-                offlineMs
+                offlineMs,
+                ...(isWechat ? { canSend } : {})
             });
-            if (!isCurrentWorker(accountId, wrk)) return;
-            if (action && message) {
-                addAccountLog(action, message, accountId, wrk.name, { reason: normalizedReason });
-            }
+            const recordDelivery = sent => {
+                if (sent === false || !isCurrentWorker(accountId, wrk)) return;
+                if (action && message) {
+                    addAccountLog(action, message, accountId, wrk.name, { reason: normalizedReason });
+                }
+            };
+            if (isWechat && delivery && typeof delivery.then === 'function') {
+                delivery.then(recordDelivery).catch(() => {});
+            } else recordDelivery(delivery);
         };
 
         // 微信账号开启了自动刷新 Code：掉线后几秒内可能自动恢复在线。
@@ -203,47 +298,61 @@ function createWorkerManager(deps) {
                 accountName: wrk.name,
                 reason: normalizedReason
             });
+            const pending = {
+                timerKey: `offline_reminder_${accountId}_${wrk.generation}`
+            };
+            wrk.pendingOfflineReminder = pending;
+            const isPending = () => isCurrentWorker(accountId, wrk)
+                && wrk.pendingOfflineReminder === pending;
             const cancelReminder = (note) => {
-                if (!isCurrentWorker(accountId, wrk)) return;
-                const current = workers[accountId];
-                current.offlineReminderTriggered = false;
-                log('系统', `微信账号 ${wrk.name} 已自动恢复在线，撤销下线提醒`, {
-                    accountId: String(accountId),
-                    accountName: wrk.name,
-                    reason: normalizedReason
-                });
+                if (!isPending()) return;
+                cancelPendingOfflineReminder(accountId, wrk);
+                wrk.offlineReminderTriggered = false;
                 addAccountLog('offline_reminder_cancelled',
-                    `账号 ${wrk.name} 自动刷新成功恢复在线，撤销下线提醒${note ? `（${note}）` : ''}`,
+                    `账号 ${wrk.name} 已恢复在线，撤销下线提醒${note ? `（${note}）` : ''}`,
                     accountId, wrk.name, { reason: normalizedReason });
             };
-            setTimeout(() => {
+            const confirm = async (finalCheck = false) => {
+                if (!isPending()) return;
+                let connected = null;
                 try {
-                    if (isWorkerConnected(accountId)) {
-                        cancelReminder();
-                        return;
+                    // 必须读取当前代的实时游戏连接状态；进程存在、缓存缺失或 RPC
+                    // 超时都不能作为离线证据。RPC 返回后再次核对本次掉线事件。
+                    const status = await callWorkerApi(accountId, 'getRuntimeStatus', { _timeoutMs: 5000 });
+                    if (!isPending()) return;
+                    connected = status?.connection?.connected;
+                    if (typeof connected === 'boolean') {
+                        wrk.status = normalizeStatusForPanel({
+                            ...wrk.status, connection: { ...wrk.status?.connection, connected }
+                        }, accountId, wrk.name);
+                        connected = isWorkerConnected(accountId);
                     }
-                    // 可能恰好处于重启换 Worker 的空档，宽限复检一次再定论
-                    setTimeout(() => {
-                        try {
-                            if (isWorkerConnected(accountId)) {
-                                cancelReminder('宽限复检');
-                                return;
-                            }
-                            log('系统', `微信账号 ${wrk.name} 确认仍离线，发送下线提醒`, {
-                                accountId: String(accountId),
-                                accountName: wrk.name,
-                                reason: normalizedReason
-                            });
-                        } catch (err) {
-                            log('错误', `下线提醒延迟确认异常，按仍离线发送: ${err.message}`);
-                        }
-                        sendReminder();
-                    }, WECHAT_REMINDER_RECHECK_DELAY_MS);
                 } catch (err) {
-                    log('错误', `下线提醒延迟确认异常，按仍离线发送: ${err.message}`);
-                    sendReminder();
+                    if (!isPending()) return;
+                    log('系统', `账号 ${wrk.name} 下线提醒状态确认暂不可用: ${err.message}`, {
+                        accountId: String(accountId), accountName: wrk.name
+                    });
                 }
-            }, WECHAT_REMINDER_CONFIRM_DELAY_MS);
+                if (!isPending()) return;
+                if (connected === true) {
+                    wrk.disconnectedSince = 0;
+                    cancelReminder(finalCheck ? '宽限复检' : '实时状态确认');
+                    return;
+                }
+                if (!finalCheck) {
+                    scheduler.setTimeoutTask(pending.timerKey, WECHAT_REMINDER_RECHECK_DELAY_MS,
+                        () => confirm(true));
+                    return;
+                }
+                cancelPendingOfflineReminder(accountId, wrk);
+                if (connected !== false) {
+                    // 未知状态留待下一次明确离线事件处理，不能按离线发送。
+                    wrk.offlineReminderTriggered = false;
+                    return;
+                }
+                sendReminder();
+            };
+            scheduler.setTimeoutTask(pending.timerKey, WECHAT_REMINDER_CONFIRM_DELAY_MS, () => confirm());
             return true;
         }
 
@@ -338,18 +447,11 @@ function createWorkerManager(deps) {
                 }
             });
         }
-        const gatewayEnv = gatewayManager.isGatewayMode()
-            ? {
-                FARM_NETWORK_MODE: 'gateway',
-                FARM_GATEWAY_SOCK: gatewayManager.getGatewaySock(account.id),
-            }
-            : {};
         return fork(workerScriptPath, [], {
             stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
             env: {
                 ...processRef.env,
                 FARM_ACCOUNT_ID: String(account.id || ''),
-                ...gatewayEnv,
             }
         });
     }
@@ -358,34 +460,57 @@ function createWorkerManager(deps) {
      * 根据运行模式创建 Worker
      */
     function createWorker(account) {
-        // 网关模式每个账号要独立进程（自己的 socket 与 env），thread 满足不了
-        if (threadMode && !gatewayManager.isGatewayMode()) return createThreadWorker(account);
+        if (threadMode) return createThreadWorker(account);
         return createForkWorker(account);
     }
 
     /**
      * 启动账号 Worker
      */
-    function startWorker(account) {
+    function startWorker(account, sessionId) {
         if (!account || !account.id) return false;
-        if (workers[account.id]) return false;
-        if (gatewayManager.isGatewayMode()) {
-            // 先把连接网关拉起来（已存在则直接复用），再起 worker
-            return gatewayManager.ensureGateway(account.id)
-                .then(() => startWorkerNow(account))
-                .catch((error) => {
-                    log('错误', `账号 ${account.name} 的连接网关启动失败: ${error.message}`, {
-                        accountId: String(account.id), accountName: account.name
-                    });
-                    return false;
-                });
+        if (workers[account.id] || startReservations.has(String(account.id))) return false;
+        const reservation = reserveStart(account);
+        account = reservation.account;
+        if (managed) {
+            // Only session lookup may fall back; quota/start errors must not retry the launch.
+            const lookup = sessionId !== undefined ? sessionId : findAccountSessionSafe(account).catch(() => undefined);
+            return Promise.resolve(lookup)
+                .then((sid) => startWorkerNow(account, sid))
+                .finally(() => releaseStart(account, reservation));
         }
-        return startWorkerNow(account);
+        try { return startWorkerNow(account); }
+        finally { releaseStart(account, reservation); }
     }
 
-    function startWorkerNow(account) {
+    // managed 模式下从宿主取会话；同步返回 Promise，供 startWorker 串接。
+    function findAccountSessionSafe(account) {
+        return listHostedSessions().then(sessions => {
+            const found = findAccountSession(sessions || [], account);
+            return found ? found.sessionId : undefined;
+        });
+    }
+
+    // 供 runtime-engine 在托管模式下显式带 sessionId 启动
+    async function startAccountWorker(account, { canStart = () => true } = {}) {
+        if (!canStart() || !account?.id) return;
+        if (!managed) return startWorker(account);
+        if (workers[account.id] || startReservations.has(String(account.id))) return false;
+        const reservation = reserveStart(account);
+        account = reservation.account;
+        try {
+            let sessionId;
+            try { sessionId = await findAccountSessionSafe(account); }
+            catch { /* 宿主暂时不可用：让 worker 自己开新会话 */ }
+            if (!canStart()) return;
+            return startWorkerNow(account, sessionId);
+        } finally { releaseStart(account, reservation); }
+    }
+
+    function startWorkerNow(account, sessionId) {
         if (!account || !account.id) return false;
         if (workers[account.id]) return false;
+        account = assertAccountStartAllowed(account);
 
         const runningCount = Object.keys(workers).length;
         if (resourcePolicy.maxRunningAccounts > 0 && runningCount >= resourcePolicy.maxRunningAccounts) {
@@ -425,13 +550,16 @@ function createWorkerManager(deps) {
         const generation = ++workerGeneration;
         workers[account.id] = {
             process: proc,
+            accountKey: accountSessionKey(account),
             generation,
             status: null,
+            connectionState: 'connecting',
             logs: [],
             requests: new Map(),
             reqId: 1,
             name: account.name,
             username: account.username || '',
+            owner: accountOwner(account),
             platform: account.platform || 'qq',
             gid: account.gid || '',
             openId: account.openId || account.open_id || '',
@@ -452,7 +580,14 @@ function createWorkerManager(deps) {
         try {
             proc.send({
                 type: 'start',
-                config: { code: account.code, platform: account.platform, loginType: account.loginType || 'manual' }
+                config: {
+                    code: sessionId ? undefined : account.code,
+                    accountId: String(account.id),
+                    accountKey: accountSessionKey(account),
+                    sessionId,
+                    platform: account.platform,
+                    loginType: account.loginType || 'manual'
+                }
             });
             proc.send({
                 type: 'config_sync',
@@ -560,21 +695,46 @@ function createWorkerManager(deps) {
         });
     }
 
-    function stopWorker(accountId) {
+    function findAccount(accountId) {
+        const data = typeof getAccounts === 'function' ? getAccounts() : { accounts: [] };
+        return (data.accounts || []).find(a => String(a.id) === String(accountId)) || null;
+    }
+
+    /**
+     * 停止 Worker。参数可以是账号 id，也可以是账号对象：
+     * 托管模式下这个位置注入的是 stopAccountWorker(account)，
+     * 面板停止传的是 id —— 两边都要能接住，否则托管模式会静默什么都不做。
+     */
+    function stopWorker(accountOrId, { closeSession = true } = {}) {
+        const accountId = accountOrId && typeof accountOrId === 'object'
+            ? accountOrId.id
+            : accountOrId;
         const wrk = workers[accountId];
         if (!wrk) return;
 
         const targetProc = wrk.process;
         wrk.stopping = true;
+        wrk.connectionState = 'stopping';
+        wrk.status = normalizeStatusForPanel({ ...wrk.status,
+            connection: { ...wrk.status?.connection, connected: false } }, accountId, wrk.name);
         wrk.codeConsumedAt = 0;
-
-        // 用户显式停止账号：连接网关也一起收掉（重启 worker 不会杀网关，只有这里才杀）
-        try { gatewayManager.killGateway(accountId, '停止账号'); } catch { }
 
         // 发送停止指令（fork 模式下通道已关闭时 send 会同步抛错，走强制杀死兜底）
         try {
             wrk.process.send({ type: 'stop' });
         } catch { }
+
+        // 显式停止账号：托管模式下连宿主会话一起关掉（重启 worker 只 detach）
+        if (managed && closeSession) {
+            const key = wrk.accountKey || accountSessionKey(findAccount(accountId) || { id: accountId });
+            // 宿主会话没关掉等于没停：Worker 已 detach，但游戏连接仍留在宿主进程里，
+            // 面板会继续显示运行中，手动停止也看起来无效。失败必须留日志，不能静默吞。
+            void Promise.resolve(stopHostedAccount(String(accountId), key)).catch((error) => {
+                log('警告', `账号 ${accountId} 的宿主会话关闭失败：${error && error.message ? error.message : error}`, {
+                    accountId: String(accountId)
+                });
+            });
+        }
 
         // 1 秒后强制杀死
         scheduler.setTimeoutTask(`force_kill_${  accountId}`, 1000, () => {
@@ -603,32 +763,109 @@ function createWorkerManager(deps) {
         });
     }
 
+    // 等待 worker 真正退出（带 2.5s 强杀兜底），用于托管模式下的 detach/stop。
+    function endWorker(worker, type) {
+        if (!worker) return Promise.resolve();
+        return new Promise((resolve, reject) => {
+            const child = worker.process;
+            let settled = false;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                try { child.off && child.off('exit', onExit); } catch { }
+                resolve();
+            };
+            const onExit = () => finish();
+            const timer = setTimeout(() => {
+                try { child.kill(); } catch { }
+                // 兜底：个别运行模式 kill 之后不再派发 exit 事件。不补这层，
+                // 停止流程会永远挂着，账号在面板上一直是「运行中」。
+                setTimeout(() => {
+                    if (settled) return;
+                    if (child.exitCode != null || child.signalCode) return finish();
+                    settled = true;
+                    child.off?.('exit', onExit);
+                    reject(new Error('Worker 强制停止后仍未确认退出'));
+                }, 1000);
+            }, 2500);
+            child.once('exit', onExit);
+            if (child.exitCode != null || child.signalCode) { finish(); return; }
+            try { child.send({ type }); }
+            catch { try { child.kill(); } catch {} }
+        });
+    }
+
+    async function stopAccountWorker(accountOrId) {
+        const account = accountOrId && typeof accountOrId === 'object'
+            ? accountOrId
+            : (findAccount(accountOrId) || { id: accountOrId });
+        if (!account || account.id === undefined || account.id === null) return;
+        const wrk = workers[account.id];
+        if (wrk) { wrk.stopping = true; await endWorker(wrk, 'stop'); }
+        if (managed) {
+            const key = wrk?.accountKey || accountSessionKey(account);
+            try {
+                await stopHostedAccount(String(account.id), key);
+            } catch (error) {
+                // 吞掉会把「宿主会话没关、游戏连接还活着」变成无痕的假停止
+                log('警告', `账号 ${account.id} 的宿主会话关闭失败：${error && error.message ? error.message : error}`, {
+                    accountId: String(account.id),
+                    accountName: account.name
+                });
+                throw error;
+            }
+        }
+        if (wrk && workers[account.id] === wrk) { delete workers[account.id]; }
+    }
+
+    async function detachAllWorkers() {
+        await Promise.all(Object.values(workers).map(w => endWorker(w, 'detach')));
+        for (const id of Object.keys(workers)) delete workers[id];
+    }
+
     /**
      * 重启账号 Worker
      */
-    function restartWorker(account) {
-        if (!account) return;
+    function restartWorker(account, { canStart = () => true } = {}) {
+        if (!account || !canStart()) return;
+        if (startReservations.has(String(account.id))) return false;
+        // Check before stopping so an over-quota restart cannot evict an existing worker.
+        account = assertAccountStartAllowed(account);
+        if (managed) {
+            const reservation = reserveStart(account);
+            return Promise.resolve(stopAccountWorker(account))
+                .then(() => {
+                    releaseStart(account, reservation);
+                    return canStart() ? startAccountWorker(account, { canStart }) : undefined;
+                }).finally(() => releaseStart(account, reservation));
+        }
         const accountId = account.id;
         const wrk = workers[accountId];
 
         // 如果未运行，直接启动
-        if (!wrk) return startWorker(account);
+        if (!wrk) return canStart() ? startWorker(account) : undefined;
 
         const targetProc = wrk.process;
+        const reservation = reserveStart(account);
         let restarted = false;
 
         const doRestart = () => {
             if (restarted) return;
+            if (!canStart()) { releaseStart(account, reservation); return; }
             restarted = true;
             scheduler.clear(`restart_fallback_${  accountId}`);
-
-            const current = workers[accountId];
-            if (!current) return startWorker(account);
-            if (current.process !== targetProc) return;
-
-            retireWorker(accountId, current, 'Worker restarted');
-            delete workers[accountId];
-            startWorker(account);
+            try {
+                const current = workers[accountId];
+                if (current && current.process !== targetProc) return;
+                if (current) {
+                    retireWorker(accountId, current, 'Worker restarted');
+                    delete workers[accountId];
+                }
+                releaseStart(account, reservation);
+                return startWorker(account);
+            } catch (error) { reportStartError(account, error); }
+            finally { releaseStart(account, reservation); }
         };
 
         const forceKill = () => {
@@ -652,6 +889,7 @@ function createWorkerManager(deps) {
         // 1500ms 超时回退
         scheduler.setTimeoutTask(`restart_fallback_${  accountId}`, 1500, () => {
             if (restarted) return;
+            if (!canStart()) { releaseStart(account, reservation); return; }
             forceKill();
             doRestart();
         });
@@ -681,7 +919,29 @@ function createWorkerManager(deps) {
         } else if (msg.type === 'qq_code_consumed') {
             if (wrk) wrk.codeConsumedAt = Date.now();
             maybeReleaseNapcatQq();
+        } else if (msg.type === 'connection_state') {
+            if (wrk.stopping) return;
+            const connected = msg.connected === true;
+            wrk.connectionState = connected ? 'online' : (msg.terminal ? 'offline' : 'reconnecting');
+            wrk.status = normalizeStatusForPanel({ ...wrk.status,
+                connection: { ...wrk.status?.connection, connected } }, accountId, wrk.name);
+            if (typeof onStatusSync === 'function') onStatusSync(accountId, wrk.status, wrk.name);
+            if (connected) {
+                cancelPendingOfflineReminder(accountId, wrk);
+                wrk.disconnectedSince = 0;
+                wrk.offlineReminderTriggered = false;
+            } else {
+                if (!wrk.disconnectedSince) wrk.disconnectedSince = Date.now();
+                if (msg.terminal) {
+                    notifyAbnormalOffline(accountId, wrk, `session_closed:${cleanText(msg.reason) || '游戏会话已结束'}`);
+                    // The old host session is already closed. Never stop an account by key here:
+                    // a credential refresh may already be opening a replacement host session.
+                    stopWorker(accountId, { closeSession: false });
+                }
+            }
         } else if (msg.type === 'status_sync') {
+            // A queued online snapshot cannot revive a worker already being stopped.
+            if (wrk.stopping) return;
             // 状态同步
             wrk.status = normalizeStatusForPanel(msg.data, accountId, wrk.name);
             if (typeof onStatusSync === 'function') {
@@ -708,13 +968,19 @@ function createWorkerManager(deps) {
             }
 
             // 连接状态追踪和离线提醒
-            const isConnected = !!(msg.data && msg.data.connection && msg.data.connection.connected);
-            if (isConnected) {
+            const isConnected = msg.data?.connection?.connected;
+            if (isConnected === true) {
+                wrk.connectionState = 'online';
+                if (cancelPendingOfflineReminder(accountId, wrk)) {
+                    addAccountLog('offline_reminder_cancelled', `账号 ${wrk.name} 已恢复在线，撤销下线提醒`,
+                        accountId, wrk.name);
+                }
                 wrk.disconnectedSince = 0;
                 wrk.offlineReminderTriggered = false;
                 wrk.autoDeleteTriggered = false;
                 wrk.wsError = null;
-            } else if (!wrk.stopping) {
+            } else if (isConnected === false && !wrk.stopping) {
+                if (wrk.connectionState === 'online') wrk.connectionState = 'reconnecting';
                 const now = Date.now();
                 if (!wrk.disconnectedSince) wrk.disconnectedSince = now;
 
@@ -803,6 +1069,9 @@ function createWorkerManager(deps) {
 
             // Code 400 = 登录失效
             if (code === 400) {
+                wrk.connectionState = 'offline';
+                wrk.status = normalizeStatusForPanel({ ...wrk.status,
+                    connection: { ...wrk.status?.connection, connected: false } }, accountId, wrk.name);
                 notifyAbnormalOffline(accountId, wrk, `ws_400:${message || '登录失效'}`,
                     'offline_reminder', `账号 ${wrk.name} 登录失效，已发送下线提醒`);
                 addAccountLog('ws_400', `账号 ${  wrk.name  } 登录失效，请更新 Code`,
@@ -817,7 +1086,7 @@ function createWorkerManager(deps) {
                         accountId, accountName: wrk.name
                     });
                     addAccountLog('ws_400_need_rescan', 'Code 已失效，请重新扫码', accountId, wrk.name);
-                resetLoginSince(accountId);
+                    resetLoginSince(accountId);
                     wrk.stopping = true;
                     stopWorker(accountId);
                 } else if (typeof refreshAccountCode === 'function') {
@@ -843,6 +1112,8 @@ function createWorkerManager(deps) {
             wrk.lastPongAt = Date.now();
             wrk.watchdogMisses = 0;
         } else if (msg.type === 'account_kicked') {
+            // 同 ws_reconnect_failed：停止中的 Worker 补发的顶号消息不应再触发停止/重登流程
+            if (wrk && wrk.stopping) return;
             // 被踢下线
             const reason = msg.reason || '未知';
             log('系统', `账号 ${  wrk.name  } 被踢下线，已自动停止账号`, {
@@ -868,6 +1139,14 @@ function createWorkerManager(deps) {
                 scheduleAutoRelogin(accountId, `kickout:${reason}`);
             }
         } else if (msg.type === 'ws_reconnect_failed') {
+            // 正在被（手动或自动）停止的 Worker 在退出前可能还会补发这条消息：
+            // 如果这里不去理会、不重新排程自动重登，就可以避免「点了停止却被拉回运行中」。
+            if (wrk && wrk.stopping) {
+                log('系统', `账号 ${  wrk.name  } 已在停止中，忽略掉线重试消息`, {
+                    accountId: String(accountId), accountName: wrk.name
+                });
+                return;
+            }
             const reason = msg.reason || '未知';
             log('系统', `账号 ${  wrk.name  } 连接多次重试失败，已自动停止账号`, {
                 accountId: String(accountId),
@@ -931,10 +1210,31 @@ function createWorkerManager(deps) {
 
             const pending = wrk.requests.get(id);
             if (pending) {
+                recordApiCall(pending, error ? 'error' : 'ok');
                 if (error) pending.reject(restoreWorkerError(error, msg.errorDetails));
                 else pending.resolve(result);
                 wrk.requests.delete(id);
+            } else {
+                apiCallDiagnostics.lateResponses++;
             }
+        } else if (msg.type === 'known_friend_gids_sync' || msg.type === 'known_friend_gid_remove') {
+            const store = require('../models/store');
+            const current = store.getKnownFriendGids(accountId);
+            const validGid = value => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+            let next;
+            if (msg.type === 'known_friend_gids_sync') {
+                if (!Array.isArray(msg.gids)) return;
+                next = [...new Set([...current, ...msg.gids.filter(validGid)])];
+            } else {
+                if (!validGid(msg.gid)) return;
+                next = current.filter(gid => gid !== msg.gid);
+            }
+            if (next.length !== current.length || next.some((gid, index) => gid !== current[index])) {
+                store.setKnownFriendGids(accountId, next);
+            }
+            // Persist before sending any configuration back to the worker. Later
+            // blacklist/settings updates must include the newly imported GIDs.
+            proc.send({ type: 'config_sync', config: buildConfigSnapshotForAccount(accountId) });
         } else if (msg.type === 'friend_blacklist_add') {
             // 好友黑名单添加
             const gid = Number(msg.gid) || 0;
@@ -989,14 +1289,18 @@ function createWorkerManager(deps) {
             const { maybeRunDailyAutoRead } = require('../services/friend-pool-autoread');
             const accountList = (typeof getAccounts === 'function' ? (getAccounts().accounts || []) : [])
                 .map((account) => ({ id: account.id, name: account.name, platform: account.platform }));
-            maybeRunDailyAutoRead({ accounts: accountList, callWorkerApi })
+            const isAccountAvailable = (accountId) => {
+                const wrk = workers[String(accountId)];
+                return !!(wrk && wrk.process && !wrk.stopping && wrk.status?.connection?.connected);
+            };
+            maybeRunDailyAutoRead({ accounts: accountList, callWorkerApi, isAccountAvailable })
                 .then((result) => {
                     if (!result) return;
                     if (result.skipped) {
                         if (result.reason === '号池资料已齐全') log('好友', '每日自动读取等级：号池资料已齐全，跳过');
                         return;
                     }
-                    log('好友', `每日自动读取等级：本轮读取 ${result.read} 条，共用 ${result.accounts.length} 个账号，今日还剩 ${result.remainingToday} 条`);
+                    log('好友', `每日自动读取等级：本轮读取 ${result.read} 条，共用 ${result.accounts.length} 个账号，待补资料 ${result.remaining} 条`);
                 })
                 .catch((error) => log('好友', `每日自动读取等级异常：${error && error.message ? error.message : error}`));
         } catch (error) {
@@ -1044,7 +1348,10 @@ function createWorkerManager(deps) {
                 log('错误', `账号 ${wrk.name} Worker 连续 ${Math.round(WATCHDOG_TIMEOUT_MS / 1000)} 秒无响应，正在自动重启`, {
                     accountId, accountName: wrk.name
                 });
-                if (account) restartWorker(account);
+                if (account) {
+                    try { Promise.resolve(restartWorker(account)).catch(error => reportStartError(account, error)); }
+                    catch (error) { reportStartError(account, error); }
+                }
                 continue;
             }
             try { wrk.process.send({ type: 'watchdog_ping', at: now }); } catch { }
@@ -1062,18 +1369,20 @@ function createWorkerManager(deps) {
         const lastArg = args.at(-1);
         const customTimeout = lastArg && typeof lastArg === 'object' && lastArg._timeoutMs;
         const timeoutMs = customTimeout
-            ? Number(lastArg._timeoutMs) || DEFAULT_API_TIMEOUT_MS
-            : METHOD_TIMEOUT_MS[method] || DEFAULT_API_TIMEOUT_MS;
+            ? getApiTimeoutMs(method, true, lastArg._timeoutMs)
+            : getApiTimeoutMs(method, false);
 
         const actualArgs = customTimeout ? args.slice(0, -1) : args;
 
         return new Promise((resolve, reject) => {
             const reqId = wrk.reqId++;
-            wrk.requests.set(reqId, { resolve, reject });
+            wrk.requests.set(reqId, { resolve, reject, startedAt: Date.now(), timeoutMs,
+                diagnosticMethod: diagnosticMethods.has(method) ? method : 'other' });
 
             // API 超时保护
             scheduler.setTimeoutTask(`api_timeout_${  accountId  }_${  wrk.generation  }_${  reqId}`, timeoutMs, () => {
                 if (wrk.requests.has(reqId)) {
+                    recordApiCall(wrk.requests.get(reqId), 'timeout');
                     wrk.requests.delete(reqId);
                     reject(workerApiError(method, timeoutMs, accountId));
                 }
@@ -1090,9 +1399,14 @@ function createWorkerManager(deps) {
 
     return {
         startWorker,
+        startAccountWorker,
+        assertAccountStartAllowed,
         stopWorker,
+        stopAccountWorker,
+        detachAllWorkers,
         restartWorker,
         callWorkerApi,
+        getDiagnosticState,
         // 插件宿主注入点：admin server 侧建好 host 后回填，供新 worker 启动时同步插件清单
         setPluginHost: (host) => { pluginHostRef = host || null; },
         getResourceStatus: () => ({
@@ -1101,6 +1415,9 @@ function createWorkerManager(deps) {
             governor: { active: activePermits.size, queued: permitQueue.length }
         }),
         dispose: () => {
+            for (const [accountId, wrk] of Object.entries(workers)) {
+                cancelPendingOfflineReminder(accountId, wrk);
+            }
             scheduler.dispose();
             resourceMonitor.dispose();
         },

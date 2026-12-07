@@ -26,6 +26,7 @@ const { FIREWORK_ITEM_ID, createFireworkUse } = require('./firework-use');
 const { evaluateSellCondition } = require('../config/sell-conditions');
 const { compareBagSeedGameOrder } = require('../utils/bag-seed-order');
 const { updateStatusGold } = require('./status');
+const { observeBalance } = require('../utils/balance-observation');
 
 // ItemInfo.json 里没有登记、但牧场配置里存在的物品（例如 1008 松果、101624 故友重逢礼包）。
 // 这类物品原本会退化成「物品1008」这样的占位名，这里按 id 回落到 MCItemInfo 的 name/type。
@@ -105,12 +106,46 @@ function getDateKey() {
 
 // ---- RPC 调用 ----
 
+// 仅明确选择合并的只读请求共享在途读取，不缓存已完成的结果。
+let pendingBagRead = null;
+
 async function getBag(options = {}) {
-  // options.fresh：藏品写操作核对材料余额时传 true；当前每次都真实请求，参数仅统一调用约定
-  void options;
+  const state = getUserState();
+  const gid = state?.gid;
+  const observation = state?.balanceObservedAt;
+  const coalesce = options?.coalesce === true && options?.fresh !== true && !!gid;
+  if (coalesce && pendingBagRead?.state === state && pendingBagRead.gid === gid
+      && pendingBagRead.observation === observation) {
+    return pendingBagRead.request;
+  }
+
+  const request = readBag(state, gid, observation);
+  if (!coalesce) return request;
+
+  const pending = { state, gid, observation, request };
+  pendingBagRead = pending;
+  try {
+    return await request;
+  } finally {
+    if (pendingBagRead === pending) pendingBagRead = null;
+  }
+}
+
+async function readBag(state, gid, observation) {
+  const requestedAt = Date.now();
   const request = types.BagRequest.encode(types.BagRequest.create({})).finish();
   const { body } = await sendMsgAsync('gamepb.itempb.ItemService', 'Bag', request);
-  return types.BagReply.decode(body);
+  const reply = types.BagReply.decode(body);
+  if (gid && state === getUserState() && state.gid === gid && state.balanceObservedAt === observation) {
+    for (const item of getBagItems(reply)) {
+      const key = ({ 1: 'gold', 1001: 'gold', 1002: 'coupon', 1005: 'goldBean' })[String(item.id)];
+      // 不覆盖在 Bag 请求期间已到达的更近推送，也不把未下发资产当作零。
+      if (key && Object.hasOwn(item, 'count') && !(state.balanceObservedAt?.[key] > requestedAt)) {
+        observeBalance(state, key, item.count);
+      }
+    }
+  }
+  return reply;
 }
 
 function toSellItem(raw) {
@@ -133,7 +168,17 @@ async function sellItems(items) {
 /**
  * 使用背包物品。官方请求要求携带物品 UID；未显式传入时从背包查找。
  */
+function assertGeneralItemUse(itemId) {
+  const { requiresTargetedFarmItemUse } = require('./farm-interaction-items');
+  if (requiresTargetedFarmItemUse(getItemById(toNum(itemId)))) {
+    throw Object.assign(new Error('此农场道具需要明确选择目标，请在农场道具面板中操作'), {
+      code: 'FARM_ITEM_VALIDATION', outcomeUnknown: false,
+    });
+  }
+}
+
 async function useItem(itemId, count = 1, uid = 0) {
+  assertGeneralItemUse(itemId);
   if (toNum(itemId) === FIREWORK_ITEM_ID) return useFirework(count, uid);
   return describeUseReply(await useBagItem(itemId, count, uid));
 }
@@ -196,6 +241,8 @@ async function useBagItem(itemId, count, uid, target) {
 }
 
 async function batchUseItems(entries) {
+  // Validate the entire batch before encoding or dispatching any item use.
+  for (const entry of entries || []) assertGeneralItemUse(entry.itemId);
   const items = (entries || []).map((e) => ({
     id: toLong(e.itemId),
     count: toLong(e.count || 1),
@@ -455,8 +502,8 @@ async function getCurrentTotalsFromBag() {
 
 // ---- 背包详情 ----
 
-async function getBagDetail() {
-  const bag = await getBag();
+async function getBagDetail(options = {}) {
+  const bag = await getBag({ coalesce: true, ...options });
   const items = getBagItems(bag);
 
   // 原始物品列表
@@ -569,7 +616,23 @@ async function getBagDetail() {
     totalKinds: resultItems.length,
     items: resultItems,
     originalItems,
+    systemItems: buildSystemItems(resultItems),
   };
+}
+
+// App 端「库存与化肥」四项依赖 systemItems：普通化肥(1011)/有机化肥(1012)/普通收藏点(3001)/典藏收藏点(3002)。
+// 直接从本次 Bag 已去重的 resultItems 中投影，不额外 RPC、不新建缓存；空库存返回 []，App 端可正常显示 0。
+const SYSTEM_ITEM_IDS = new Set([1011, 1012, 3001, 3002]);
+function buildSystemItems(resultItems) {
+  return (resultItems || [])
+    .filter((entry) => entry && SYSTEM_ITEM_IDS.has(Number(entry.id)))
+    .map((entry) => ({
+      id: Number(entry.id),
+      count: Number(entry.count) || 0,
+      name: entry.name || '',
+      interactionType: entry.interactionType || '',
+      hoursText: entry.interactionType === 'fertilizerbucket' ? entry.hoursText : '',
+    }));
 }
 
 // ---- 出售果实 ----
@@ -755,8 +818,9 @@ async function sellAllFruits() {
 /**
  * 获取背包中的种子列表
  */
-async function getBagSeeds() {
-  const bag = await getBag();
+async function getBagSeeds(options = {}) {
+  // 自动种植也用此接口核验买后库存，默认仍须独立真实读取。
+  const bag = await getBag(options);
   const items = getBagItems(bag);
   const seedMap = new Map();
   const fallbackSeedIds = [];

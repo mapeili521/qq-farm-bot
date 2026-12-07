@@ -36,6 +36,37 @@ function stripProtectedWxCredentials(source) {
   return result;
 }
 
+const HAR_CODE_MAX_LENGTH = 4096;
+const HAR_GIDS_MAX_COUNT = 10000;
+const HAR_MIXED_FIELDS = [
+  ...PROTECTED_WX_CREDENTIAL_FIELDS, 'gatewayUrl', 'wxid', 'wxSessionId',
+  'wxLoginTaskId', 'napcatLoginTaskId', 'napcatChannelId', 'openId', 'openid',
+  'uin', 'qqFriendOpenIds', 'qqFriendImportResult', 'friendOpenIdsError',
+];
+
+function validateHarLogin(body, store) {
+  if (store?.getLoginFeatureFlags?.().harLogin !== true) return { error: 'HAR 登录功能未开启', status: 403 };
+  if (body.platform !== 'qq') return { error: 'HAR 登录仅支持 QQ 平台', status: 400 };
+  if (HAR_MIXED_FIELDS.some(field => Object.hasOwn(body, field))) {
+    return { error: 'HAR 登录不能混用其他登录凭据或会话', status: 400 };
+  }
+  if (typeof body.code !== 'string' || !body.code.trim() || body.code.length > HAR_CODE_MAX_LENGTH
+    || /[\s\u0000-\u001f\u007f]/.test(body.code.trim())) {
+    return { error: 'HAR Code 无效或超出长度限制', status: 400 };
+  }
+  if (!Array.isArray(body.knownFriendGids) || body.knownFriendGids.length > HAR_GIDS_MAX_COUNT) {
+    return { error: 'HAR 好友 GID 列表无效或超过 10000 条', status: 400 };
+  }
+  const gids = new Set();
+  for (const gid of body.knownFriendGids) {
+    if (typeof gid !== 'string' || !/^[1-9]\d*$/.test(gid) || !Number.isSafeInteger(Number(gid))) {
+      return { error: 'HAR 好友 GID 必须为正安全整数', status: 400 };
+    }
+    gids.add(Number(gid));
+  }
+  return { gids: [...gids] };
+}
+
 const CLIENT_VERSION_RE = /^\d+(?:\.\d+){2,4}_\d{8}$/;
 
 function parseOfficialGatewayUrl(value) {
@@ -236,18 +267,54 @@ function registerAdminAccountRoutes({
   app.post("/api/accounts", async (req, res) => {
     try {
       const rawBody = req.body && typeof req.body === "object" ? req.body : {};
-      const body = stripProtectedWxCredentials(rawBody);
+      const isHarLogin = rawBody.loginType === 'har';
+      const harImport = isHarLogin ? validateHarLogin(rawBody, store) : null;
+      if (harImport?.error) return res.status(harImport.status).json({ ok: false, error: harImport.error });
+      if (rawBody.napcatLoginTaskId) {
+        return res.status(400).json({ ok: false, error: "登录会话已过期，请重新扫码" });
+      }
+      const body = isHarLogin
+        ? Object.fromEntries(['id', 'name', 'code', 'platform', 'loginType', 'startAfterSave']
+          .filter(field => Object.hasOwn(rawBody, field)).map(field => [field, rawBody[field]]))
+        : stripProtectedWxCredentials(rawBody);
+      // GIDs are trusted only after the dedicated HAR validation, never as account metadata.
+      delete body.knownFriendGids;
+      if (isHarLogin) body.code = body.code.trim();
       const gateway = parseOfficialGatewayUrl(body.gatewayUrl);
       if (body.gatewayUrl && !gateway) {
         return res.status(400).json({ ok: false, error: "WebSocket URL 无效或缺少有效的 code/ver" });
       }
       if (gateway) body.code = gateway.code;
       delete body.gatewayUrl;
+      delete body.qqFriendOpenIds;
+      delete body.friendOpenIdsError;
+      delete body.qqFriendImportResult;
+      delete body.napcatChannelId;
       const startAfterSave = body.startAfterSave === true;
       delete body.startAfterSave;
       const currentUser = req.currentUser;
       const isUpdate = !!body.id;
       const isSuperAdmin = isSuperAdminUser(currentUser);
+
+      // App 扫码登录保存账号时只带 wxLoginTaskId（没有 wxSessionId/wxid）：
+      // 补齐扫码会话与 wxid，下面既有的凭证写入与消费逻辑即可复用，保证自动续期可用。
+      if (body.wxLoginTaskId && currentUser) {
+        const { pendingWxBinding } = require("./mobile-login-compat");
+        const binding = pendingWxBinding(body.wxLoginTaskId, currentUser.username);
+        if (!binding) {
+          return res.status(400).json({ ok: false, error: "微信扫码会话无效或已过期，请重新扫码" });
+        }
+        if ((body.wxSessionId && body.wxSessionId !== binding.sessionId)
+          || (body.wxid && body.wxid !== binding.openid)
+          || (body.platform && body.platform !== "wx")) {
+          return res.status(400).json({ ok: false, error: "微信扫码任务与账号参数不一致" });
+        }
+        body.wxSessionId = binding.sessionId;
+        body.wxid = binding.openid;
+        body.platform = "wx";
+        body.loginType = "wx_qr";
+      }
+      delete body.wxLoginTaskId;
 
       // 更新已有账号需要归属校验：仅超级管理员可绕过
       if (isUpdate && currentUser && !isSuperAdmin) {
@@ -266,6 +333,13 @@ function registerAdminAccountRoutes({
       }
 
       const resolvedId = isUpdate ? resolveAccountReference(body.id) : "";
+      if (isHarLogin && isUpdate) {
+        const existing = getAccountsForUser().find(account => String(account.id) === String(resolvedId || body.id));
+        if (!existing) return res.status(404).json({ ok: false, error: '账号不存在' });
+        if (existing.platform === 'wx' || hasWxRefreshIdentity(existing)) {
+          return res.status(400).json({ ok: false, error: 'HAR 登录不能更新微信账号' });
+        }
+      }
       const nextAccount = isUpdate
         ? { ...body, id: resolvedId || String(body.id) }
         : body;
@@ -329,6 +403,18 @@ function registerAdminAccountRoutes({
 
       if (!isUpdate && currentUser) nextAccount.username = currentUser.username;
       const data = addOrUpdateAccount(nextAccount);
+      if (isHarLogin) {
+        const targetId = isUpdate ? String(nextAccount.id) : String(data.accounts.at(-1)?.id || '');
+        if (!targetId) throw new Error('HAR 账号保存失败');
+        const currentGids = store.getKnownFriendGids(targetId);
+        store.setKnownFriendGids(targetId, [...new Set([...currentGids, ...harImport.gids])]);
+        // Publish the persisted snapshot before restart so worker shutdown cannot retain stale GIDs.
+        if (typeof provider.syncAccountConfig === 'function') provider.syncAccountConfig(targetId);
+        else if (typeof provider.broadcastConfig === 'function') provider.broadcastConfig(targetId);
+        if (wasRunning && typeof provider.clearFriendsCache === 'function') {
+          await provider.clearFriendsCache(targetId);
+        }
+      }
       // 重新扫码 / 重新填码 = 一次全新登录：把「已运行」的计时锚点清零，从这次登录重新算。
       // 自动刷新 Code 走的是 restartWorker，不经过这里，所以累计时长不会被误清。
       try {
@@ -384,7 +470,7 @@ function registerAdminAccountRoutes({
             if (provider.addAccountLog) {
               provider.addAccountLog(
                 "start_failed",
-                `账号 ${created.name || created.id} 后台启动失败: ${error.message || error}`,
+                `账号 ${created.name || created.id} 后台启动失败: ${isHarLogin ? '启动失败' : (error.message || error)}`,
                 created.id,
                 created.name || "",
               );
@@ -400,7 +486,7 @@ function registerAdminAccountRoutes({
           if (provider.addAccountLog) {
             provider.addAccountLog(
               "start_failed",
-              `账号 ${nextAccount.name || nextAccount.id} 后台启动失败: ${error.message || error}`,
+              `账号 ${nextAccount.name || nextAccount.id} 后台启动失败: ${isHarLogin ? '启动失败' : (error.message || error)}`,
               nextAccount.id,
               nextAccount.name || "",
             );
@@ -417,7 +503,7 @@ function registerAdminAccountRoutes({
         clientVersionUpdated,
       });
     } catch (error) {
-      res.status(500).json({ ok: false, error: error.message });
+      res.status(500).json({ ok: false, error: req.body?.loginType === 'har' ? 'HAR 账号保存失败' : error.message });
     }
   });
 

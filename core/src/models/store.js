@@ -7,6 +7,7 @@ const path = require('node:path');
 const { getDataFile, ensureDataDir } = require('../config/runtime-paths');
 const { readTextFile, readJsonFile, writeJsonFileAtomic } = require('../services/json-db');
 const { compareBagSeedGameOrder } = require('../utils/bag-seed-order');
+const { getSweetPotatoAutomationRuntime, setSweetPotatoAutomationRuntime, deleteSweetPotatoAutomationRuntime } = require('./sweet-potato-automation-runtime');
 
 // ==================== 文件路径 ====================
 
@@ -205,6 +206,7 @@ function deleteAccountCaches(accountId) {
     deleteFriendListCache(accountId);
     deleteFriendDogInfoCache(accountId);
     deleteKnownFriendGidsCache(accountId);
+    deleteSweetPotatoAutomationRuntime(accountId);
 }
 
 // ==================== 允许的策略 ====================
@@ -263,6 +265,8 @@ const DEFAULT_FERTILIZER_LAND_TYPES = ['blue', 'purple', 'gold', 'black', 'red',
 const FERTILIZER_LAND_TYPE_SET = new Set(DEFAULT_FERTILIZER_LAND_TYPES);
 
 /** 默认自动化配置 */
+const { SWEET_POTATO_WINDOW, SWEET_POTATO_AUTOMATION_KEYS } = require('../config/sweet-potato');
+const { DEFAULT_SWEET_POTATO_AUTOMATION, normalizeSweetPotatoAutomation } = require('../config/sweet-potato-automation');
 const DEFAULT_AUTOMATION = {
     farm: true,
     farm_push: true,
@@ -364,6 +368,7 @@ const DEFAULT_AUTOMATION = {
     muge_handbook_claim: false,
     muge_personality_settle: false,
     muge_auto_answer: false,
+    ...Object.fromEntries(SWEET_POTATO_AUTOMATION_KEYS.map(key => [key, false])),
     ...Object.fromEntries([...RANCH_AUTOMATION_KEYS].map(key => [key, false]))
 };
 
@@ -411,6 +416,8 @@ const SHARE_REWARD_AUTOMATION_KEYS = ['share_reward_share', 'share_reward_daily'
 // （core 是 CommonJS、web 是 TS，无法共享模块）。改一处必须改另一处，
 // 否则前端会显示后端已强制关闭的开关。
 const TIMED_ACTIVITY_AUTOMATION_GROUPS = [
+    // 以薯换福（2026-11-25 ~ 12-09）：窗口外强制关闭活动开关。
+    { ...SWEET_POTATO_WINDOW, keys: SWEET_POTATO_AUTOMATION_KEYS },
     { startTime: 1792029600, endTime: 1794844799, keys: ['mall_coupon_gift_buy', 'milk_tea_share', 'milk_tea_cashier', 'milk_tea_wages', 'milk_tea_share_daily', 'milk_tea_share_rewards', 'milk_tea_fund_rewards'] },
     { startTime: 1792029600, endTime: 1794671998, keys: ['milk_tea_upgrade', 'milk_tea_craft', 'milk_tea_boost', 'milk_tea_hire', 'milk_tea_seed_buy', 'milk_tea_work_interact'] },
     { startTime: 1790179200, endTime: 1791388799, keys: WISH_SIGN_AUTOMATION_KEYS },
@@ -521,6 +528,7 @@ function normalizeCapitalMode(value, fallback = DEFAULT_CAPITAL_MODE) {
 /** 默认账号配置 */
 const DEFAULT_ACCOUNT_CONFIG = {
     automation: DEFAULT_AUTOMATION,
+    sweetPotatoAutomation: DEFAULT_SWEET_POTATO_AUTOMATION,
     autoCodeRefresh: {
         enabled: false,
         intervalMinutes: 60
@@ -726,12 +734,6 @@ function normalizeFertilizerLandTypes(rawTypes, fallback = DEFAULT_FERTILIZER_LA
     return result;
 }
 
-// 连接网关模式：只有 'direct' 与 'gateway' 两个合法值，其他一律当直连。
-function normalizeNetworkMode(value) {
-    const mode = String(value || '').trim().toLowerCase();
-    return mode === 'gateway' ? 'gateway' : 'direct';
-}
-
 function normalizeOfflineReminder(raw) {
     const input = raw && typeof raw === 'object' ? raw : {};
     const def = DEFAULT_OFFLINE_REMINDER;
@@ -892,6 +894,7 @@ function cloneAccountConfig(config = DEFAULT_ACCOUNT_CONFIG) {
     return {
         ...cleanConfig,
         automation: auto,
+        sweetPotatoAutomation: normalizeSweetPotatoAutomation(config.sweetPotatoAutomation),
         autoCodeRefresh: {
             enabled: config.autoCodeRefresh && config.autoCodeRefresh.enabled === true,
             intervalMinutes: Math.max(1, Math.min(1440, Number(config.autoCodeRefresh && config.autoCodeRefresh.intervalMinutes) || 60))
@@ -944,7 +947,10 @@ const DEFAULT_CAPTURE_CONFIG = {
     embedded: true,
     apiBase: 'http://127.0.0.1:8450',
     apiToken: '',
-    autoImportQqGids: true
+    autoImportQqGids: true,
+    displayHost: '',
+    displayPort: '',
+    showAllAddresses: true
 };
 
 let accountFallbackConfig = (() => {
@@ -973,13 +979,11 @@ const globalConfig = {
     systemConfig: null,
     loginLinks: null,
     captureConfig: null,
+    loginFeatureFlags: { harLogin: false },
     deviceProtocol: null,
     userDeviceProtocols: {},
     antiResaleConfig: null,
     yybConfig: null,
-    // 连接网关：'direct' 由 worker 自己连游戏；'gateway' 由网关进程持有连接。
-    // 进程级开关，保存后需重启面板生效（见 docs/gateway-process.md）。
-    networkMode: 'direct'
 };
 
 function normalizeAccountConfig(raw, fallbackConfig = accountFallbackConfig) {
@@ -1019,6 +1023,8 @@ function normalizeAccountConfig(raw, fallbackConfig = accountFallbackConfig) {
             } else if (key === 'wish_sign_choice') {
                 const choice = Number(value);
                 cfg.automation[key] = Number.isInteger(choice) && choice >= 1 && choice <= 6 ? choice : 1;
+            } else if (SWEET_POTATO_AUTOMATION_KEYS.includes(key)) {
+                cfg.automation[key] = value === true;
             } else if (PLUGIN_AUTOMATION_SPECS.has(key)) {
                 // 插件自动化开关按 manifest 声明的类型与选项归一化（放在显式分支之后，避免抢先拦截）
                 cfg.automation[key] = normalizePluginAutomationValue(PLUGIN_AUTOMATION_SPECS.get(key), value);
@@ -1035,6 +1041,8 @@ function normalizeAccountConfig(raw, fallbackConfig = accountFallbackConfig) {
     if (input.petAutoFeed && typeof input.petAutoFeed === 'object') {
         cfg.petAutoFeed = normalizePetAutoFeed(input.petAutoFeed, cfg.petAutoFeed);
     }
+
+    cfg.sweetPotatoAutomation = normalizeSweetPotatoAutomation(input.sweetPotatoAutomation, cfg.sweetPotatoAutomation);
 
     // 自动刷新 Code
     if (input.autoCodeRefresh && typeof input.autoCodeRefresh === 'object') {
@@ -1147,6 +1155,7 @@ function pickDefaultPlanConfig(raw) {
     const cfg = normalizeAccountConfig(raw, DEFAULT_ACCOUNT_CONFIG);
     return {
         automation: { ...cfg.automation, ranch_policy: normalizeRanchPolicy(cfg.automation.ranch_policy) },
+        sweetPotatoAutomation: normalizeSweetPotatoAutomation(cfg.sweetPotatoAutomation),
         autoCodeRefresh: { ...cfg.autoCodeRefresh },
         plantingStrategy: cfg.plantingStrategy,
         prioritize2x2Crops: cfg.prioritize2x2Crops === true,
@@ -1288,9 +1297,6 @@ function loadGlobalConfig() {
         }
 
         // 公告
-        // 连接网关模式（进程级开关，保存后重启面板生效）
-        globalConfig.networkMode = normalizeNetworkMode(data.networkMode);
-
         if (data.announcement && typeof data.announcement === 'object') {
             globalConfig.announcement = {
                 content: String(data.announcement.content || '').trim(),
@@ -1343,6 +1349,8 @@ function loadGlobalConfig() {
         }
 
         // Code/GID 抓取服务配置
+        globalConfig.loginFeatureFlags = { harLogin: data.loginFeatureFlags?.harLogin === true };
+
         if (data.captureConfig && typeof data.captureConfig === 'object') {
             captureDefaultsMigrated = data.captureConfig.defaultsVersion !== DEFAULT_CAPTURE_CONFIG.defaultsVersion;
             globalConfig.captureConfig = {
@@ -1354,6 +1362,7 @@ function loadGlobalConfig() {
                 embedded: data.captureConfig.embedded !== false,
                 apiBase: String(data.captureConfig.apiBase || DEFAULT_CAPTURE_CONFIG.apiBase).trim(),
                 apiToken: String(data.captureConfig.apiToken || '').trim(),
+                ...require('../capture/display-config').normalizeDisplayConfig(data.captureConfig),
                 autoImportQqGids: data.captureConfig.autoImportQqGids !== false
             };
         }
@@ -1531,12 +1540,17 @@ function getNoPlantSeeds(accountId) {
     return Array.isArray(value) ? value.map(Number).filter(n => Number.isSafeInteger(n) && n > 0) : [];
 }
 
+function getSweetPotatoAutomation(accountId) {
+    return normalizeSweetPotatoAutomation(getAccountConfigSnapshot(accountId).sweetPotatoAutomation);
+}
+
 function getConfigSnapshot(accountId) {
     const cfg = getAccountConfigSnapshot(accountId);
     const auto = { ...cfg.automation, ranch_policy: normalizeRanchPolicy(cfg.automation.ranch_policy) };
     const ui = { ...globalConfig.ui };
     return {
         automation: auto,
+        sweetPotatoAutomation: normalizeSweetPotatoAutomation(cfg.sweetPotatoAutomation),
         autoCodeRefresh: { ...cfg.autoCodeRefresh },
         plantingStrategy: cfg.plantingStrategy,
         prioritize2x2Crops: cfg.prioritize2x2Crops === true,
@@ -1597,6 +1611,8 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
             } else if (key === 'wish_sign_choice') {
                 const choice = Number(value);
                 cfg.automation[key] = Number.isInteger(choice) && choice >= 1 && choice <= 6 ? choice : 1;
+            } else if (SWEET_POTATO_AUTOMATION_KEYS.includes(key)) {
+                cfg.automation[key] = value === true;
             } else if (PLUGIN_AUTOMATION_SPECS.has(key)) {
                 // 插件自动化开关按 manifest 声明的类型与选项归一化（放在显式分支之后，避免抢先拦截）
                 cfg.automation[key] = normalizePluginAutomationValue(PLUGIN_AUTOMATION_SPECS.get(key), value);
@@ -1606,6 +1622,8 @@ function applyConfigSnapshot(patch = {}, opts = {}) {
         }
     }
     disableHiddenActivityAutomation(cfg.automation);
+
+    cfg.sweetPotatoAutomation = normalizeSweetPotatoAutomation(patch.sweetPotatoAutomation, cfg.sweetPotatoAutomation);
 
     if (patch.autoCodeRefresh && typeof patch.autoCodeRefresh === 'object') {
         cfg.autoCodeRefresh = {
@@ -1882,16 +1900,6 @@ function setUsersSeeAllAccounts(enabled) {
 function setUITheme(theme) {
     const raw = String(theme || '').toLowerCase();
     return applyConfigSnapshot({ ui: { theme: raw === 'light' ? 'light' : 'dark' } });
-}
-
-function getNetworkMode() {
-    return normalizeNetworkMode(globalConfig.networkMode);
-}
-
-function setNetworkMode(mode) {
-    globalConfig.networkMode = normalizeNetworkMode(mode);
-    saveGlobalConfig();
-    return getNetworkMode();
 }
 
 function getOfflineReminder(username) {
@@ -2350,6 +2358,23 @@ function setLoginLinks(config) {
 
 // ==================== Code/GID 抓取服务配置 ====================
 
+function getLoginFeatureFlags() {
+    return { harLogin: globalConfig.loginFeatureFlags?.harLogin === true };
+}
+
+function setLoginFeatureFlags(config) {
+    if (!config || typeof config.harLogin !== 'boolean') return null;
+    const previous = globalConfig.loginFeatureFlags;
+    globalConfig.loginFeatureFlags = { harLogin: config.harLogin };
+    try {
+        saveGlobalConfig({ throwOnError: true });
+    } catch (error) {
+        globalConfig.loginFeatureFlags = previous;
+        throw error;
+    }
+    return getLoginFeatureFlags();
+}
+
 function getCaptureConfig() {
     return globalConfig.captureConfig
         ? { ...DEFAULT_CAPTURE_CONFIG, ...globalConfig.captureConfig }
@@ -2367,6 +2392,7 @@ function setCaptureConfig(config) {
         apiToken: config.apiToken === undefined || config.apiToken === null || config.apiToken === ''
             ? current.apiToken
             : String(config.apiToken).trim(),
+        ...require('../capture/display-config').normalizeDisplayConfig({ ...current, ...config }),
         autoImportQqGids: config.autoImportQqGids !== false
     };
     saveGlobalConfig();
@@ -2504,6 +2530,9 @@ function setAntiResaleConfig(config) {
 
 module.exports = {
     getConfigSnapshot,
+    getSweetPotatoAutomation,
+    getSweetPotatoAutomationRuntime,
+    setSweetPotatoAutomationRuntime,
     applyConfigSnapshot,
     getAutomation,
     getSellFruitExcludes,
@@ -2542,8 +2571,6 @@ module.exports = {
     setUsersSeeAllAccounts,
     getOfflineReminder,
     setOfflineReminder,
-    getNetworkMode,
-    setNetworkMode,
     deleteUserOfflineReminder,
     getGlobalMailer,
     setGlobalMailer,
@@ -2580,6 +2607,8 @@ module.exports = {
     getLoginLinks,
     setLoginLinks,
     DEFAULT_LOGIN_LINKS,
+    getLoginFeatureFlags,
+    setLoginFeatureFlags,
     getCaptureConfig,
     setCaptureConfig,
     DEFAULT_CAPTURE_CONFIG,

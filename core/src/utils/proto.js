@@ -55,6 +55,10 @@ async function loadProto() {
         getResourcePath('proto', 'skinpb.proto'),
         getResourcePath('proto', 'avatarframepb.proto'),
         getResourcePath('proto', 'muge.proto'),
+        getResourcePath('proto', 'maple-market.proto'),
+        getResourcePath('proto', 'giftcode.proto'),
+        getResourcePath('proto', 'rare-shop.proto'),
+        getResourcePath('proto', 'close-friend.proto'),
     ], { keepCase: true });
 
     for (const name of ['MilkTeaOperateRequest', 'MilkTeaOperateReply', 'MilkTeaGetGroupReply']) {
@@ -64,6 +68,18 @@ async function loadProto() {
     // 牧歌初启（muge.proto 自带 Muge* 系列，和 activitypb 的 List/Operate 共用服务名）
     for (const name of ['MugeListReply', 'MugeOperateRequest', 'MugeOperateReply']) {
         types[name] = root.lookupType(`gamepb.activitypb.${name}`);
+    }
+
+    types.MapleMarketOperateRequest = root.lookupType('gamepb.activitypb.MapleMarketOperateRequest');
+
+    // Manual gift codes and the server-refreshed rare shop.
+    types.GiftCodeRedeemRequest = root.lookupType('gamepb.giftcode.GiftCodeRedeemRequest');
+    for (const name of ['RefreshShopInfoRequest', 'RefreshShopInfoReply', 'RefreshShopBuyRequest', 'RefreshShopBuyReply']) {
+        types[name] = root.lookupType(`gamepb.shoppb.${name}`);
+    }
+
+    for (const name of require('../services/close-friend').CLOSE_FRIEND_PROTO_TYPES) {
+        types[name] = root.lookupType(`gamepb.closefriendpb.${name}`);
     }
 
     // 藏品（蓝晶）
@@ -214,8 +230,13 @@ async function loadProto() {
     types.CheckCanShareReply = root.lookupType('gamepb.sharepb.CheckCanShareReply');
     types.ReportShareRequest = root.lookupType('gamepb.sharepb.ReportShareRequest');
     types.ReportShareReply = root.lookupType('gamepb.sharepb.ReportShareReply');
+    types.SweetPotatoReportShareRequest = root.lookupType('gamepb.sharepb.SweetPotatoReportShareRequest');
     types.ClaimShareRewardRequest = root.lookupType('gamepb.sharepb.ClaimShareRewardRequest');
     types.ClaimShareRewardReply = root.lookupType('gamepb.sharepb.ClaimShareRewardReply');
+    types.RanchReportShareRequest = root.lookupType('gamepb.sharepb.RanchReportShareRequest');
+    types.RanchReportShareReply = root.lookupType('gamepb.sharepb.RanchReportShareReply');
+    types.RanchClaimShareRewardRequest = root.lookupType('gamepb.sharepb.RanchClaimShareRewardRequest');
+    types.RanchClaimShareRewardReply = root.lookupType('gamepb.sharepb.RanchClaimShareRewardReply');
     types.GetIllustratedListV2Request = root.lookupType('gamepb.illustratedpb.GetIllustratedListV2Request');
     types.GetIllustratedListV2Reply = root.lookupType('gamepb.illustratedpb.GetIllustratedListV2Reply');
     types.ClaimAllRewardsV2Request = root.lookupType('gamepb.illustratedpb.ClaimAllRewardsV2Request');

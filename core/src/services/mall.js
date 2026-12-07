@@ -61,11 +61,23 @@ async function getMallListBySlotType(slotType = 1) {
   return types.GetMallListBySlotTypeResponse.decode(body);
 }
 
+function purchaseInteger(value, label) {
+  const number = typeof value === 'number' ? value
+    : typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value.trim()) : NaN;
+  // 现有 PurchaseRequest 的两项都是 int32，不能让安全整数在编码时溢出。
+  if (!Number.isSafeInteger(number) || number <= 0 || number > 2147483647) {
+    throw Object.assign(new Error(`${label}必须为有效正整数`), {
+      code: 'MALL_INVALID_INPUT', outcomeUnknown: false,
+    });
+  }
+  return number;
+}
+
 async function sendPurchase(goodsId, count = 1) {
   const request = types.PurchaseRequest.encode(
     types.PurchaseRequest.create({
-      goods_id: Number(goodsId) || 0,
-      count: Number(count) || 1,
+      goods_id: purchaseInteger(goodsId, '商品编号'),
+      count: purchaseInteger(count, '购买数量'),
     })
   ).finish();
   const { body } = await sendMsgAsync('gamepb.mallpb.MallService', 'Purchase', request);
@@ -117,11 +129,18 @@ async function ensureShareBeforePurchase() {
   }
 }
 
-async function purchaseMallGoods(goodsId, count = 1) {
+async function purchaseMallGoods(goodsId, count = 1, options = {}) {
   try {
     return await sendPurchase(goodsId, count);
   } catch (error) {
     if (!isShareRequiredError(error)) throw error;
+    // 移动兼容接口只能要求用户在 QQ 中真实分享，不补造分享上报。
+    if (options?.allowShareFallback === false) {
+      const friendly = new Error('该商品需要在 QQ 中分享商城后才能领取，请完成真实分享后重试');
+      friendly.errorType = 'share_required';
+      friendly.code = SHARE_REQUIRED_CODE;
+      throw friendly;
+    }
     await ensureShareBeforePurchase();
     try {
       return await sendPurchase(goodsId, count);

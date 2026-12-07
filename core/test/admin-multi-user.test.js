@@ -73,6 +73,19 @@ async function api(pathname, { method = 'GET', body, token } = {}) {
   return { status: res.status, body: json };
 }
 
+test('Docker health probe is public while account status requires authentication', async () => {
+  const health = await api('/api/health');
+  assert.equal(health.status, 200);
+  assert.equal(health.body.ok, true);
+  const status = await api('/api/status');
+  assert.equal(status.status, 401);
+  for (const file of ['docker-compose.yml', 'core/Dockerfile']) {
+    const text = fs.readFileSync(path.resolve(__dirname, '../..', file), 'utf8');
+    assert.ok(text.includes('http://127.0.0.1:3007/api/health'), file);
+    assert.ok(!text.includes('http://localhost:3007/api/status'), file);
+  }
+});
+
 let adminToken = '';
 let aliceToken = '';
 let bobToken = '';
@@ -599,6 +612,22 @@ test('默认版本号快捷设置：格式校验 + 只改版本号其它字段�
     token: adminToken,
     body: { clientVersion: prev.clientVersion || '1.15.0.2_20261001', confirmed: true },
   });
+});
+
+test('mobile compatibility routes are registered behind authentication and account validation', async () => {
+  for (const [method, pathname] of [
+    ['GET', '/api/pets'], ['GET', '/api/game-mall'],
+    ['GET', '/api/solar-calendar'], ['GET', '/api/activity-center/activities'],
+    ['GET', '/api/ranch?view=bag'], ['POST', '/api/ranch/sell/quote'],
+    ['POST', '/api/illustrated/claim'],
+    ['GET', '/api/friends/options'], ['GET', '/api/friends/options?forceSync=true'],
+  ]) {
+    const anonymous = await api(pathname, { method });
+    assert.equal(anonymous.status, 401, pathname);
+    const missingAccount = await api(pathname, { method, token: adminToken });
+    assert.equal(missingAccount.status, 400, pathname);
+    assert.equal(missingAccount.body.ok, false, pathname);
+  }
 });
 
 test('退出登录后 token 失效', async () => {

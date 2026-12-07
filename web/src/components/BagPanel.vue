@@ -3,10 +3,12 @@ import { useIntervalFn } from '@vueuse/core'
 import { storeToRefs } from 'pinia'
 import { computed, ref, watch } from 'vue'
 import ConfirmModal from '@/components/ConfirmModal.vue'
+import FarmInteractionItemsPanel from '@/components/FarmInteractionItemsPanel.vue'
 import { useAccountStore } from '@/stores/account'
 import { useBagStore } from '@/stores/bag'
 import { useStatusStore } from '@/stores/status'
 import { useToastStore } from '@/stores/toast'
+import { bagItemCategory as getItemCategory } from '@/utils/bag-category'
 import { formatCurrencyAmountByLabel, formatGoldAmount, formatGoldBeanAmount } from '@/utils/number-format'
 
 const accountStore = useAccountStore()
@@ -20,10 +22,18 @@ const { status, loading: statusLoading, error: statusError, realtimeConnected, c
 
 const imageErrors = ref<Record<string | number, boolean>>({})
 const bagLoaded = ref(false)
+const showInteractionItems = ref(false)
+const interactionItemId = ref('')
+
+function openInteractionItem(item?: { id: string | number }) {
+  interactionItemId.value = item ? String(item.id) : ''
+  showInteractionItems.value = true
+}
 
 const CATEGORY_OPTIONS = [
   { label: '全部', value: 'all' },
   { label: '果实', value: 'fruit' },
+  { label: '超变果实', value: 'mutant' },
   { label: '种子', value: 'seed' },
   { label: '道具', value: 'tool' },
   { label: '其他', value: 'other' },
@@ -41,21 +51,6 @@ function itemType(item: any) {
   return Number(item?.itemType) || (Number(item?.id) === 6001 ? 23 : 0)
 }
 
-function getItemCategory(item: any): CategoryValue {
-  if (item?.category === 'seed')
-    return 'seed'
-  if (item?.category === 'fruit')
-    return 'fruit'
-  const type = itemType(item)
-  if (type === 17 || type === 6)
-    return 'fruit'
-  if (type === 5)
-    return 'seed'
-  if (type === 11 || Number(item?.id) === 6001)
-    return 'tool'
-  return 'other'
-}
-
 const filteredItems = computed(() => {
   if (selectedCategory.value === 'all')
     return items.value
@@ -63,7 +58,7 @@ const filteredItems = computed(() => {
 })
 
 const categoryCounts = computed(() => {
-  const counts: Record<CategoryValue, number> = { all: items.value.length, fruit: 0, seed: 0, tool: 0, other: 0 }
+  const counts: Record<CategoryValue, number> = { all: items.value.length, fruit: 0, mutant: 0, seed: 0, tool: 0, other: 0 }
   for (const item of items.value) {
     const cat = getItemCategory(item)
     counts[cat]++
@@ -93,6 +88,12 @@ const batchMode = ref(false)
 const selectedForBatch = ref<Set<number>>(new Set())
 const batchSellResult = ref<{ gold: number, goldBean: number } | null>(null)
 
+watch(selectedCategory, () => {
+  batchMode.value = false
+  selectedForBatch.value.clear()
+  batchSellResult.value = null
+})
+
 const selectedSellableCount = computed(() => {
   return selectedForBatch.value.size
 })
@@ -116,6 +117,8 @@ function canBatchSell(item: any) {
 }
 
 function canUse(item: any) {
+  if (itemType(item) === 23 && Number(item?.id) !== 6001)
+    return false
   return Boolean(item?.usable) || itemType(item) === 11 || Number(item?.id) === 6001
 }
 
@@ -152,6 +155,10 @@ function handleSellClick(item: any) {
 }
 
 function handleUseClick(item: any) {
+  if (itemType(item) === 23 && Number(item?.id) !== 6001) {
+    openInteractionItem(item)
+    return
+  }
   const count = Number(item.id) === 6001 ? 1 : Number(item.count || 1)
   useQuantity.value = count
   confirmModal.value = {
@@ -371,6 +378,8 @@ const showInitialLoading = computed(() =>
 
 watch(currentAccountId, (newId, oldId) => {
   if (oldId !== undefined && newId !== oldId) {
+    showInteractionItems.value = false
+    interactionItemId.value = ''
     bagLoaded.value = false
     bagStore.clearBag()
     statusStore.clearAccountScopedData()
@@ -392,10 +401,17 @@ useIntervalFn(loadBag, 60000)
         <div class="i-carbon-inventory-management" />
         背包
       </h2>
-      <div v-if="items.length" class="text-sm text-gray-500">
-        共 {{ items.length }} 种物品
+      <div class="flex flex-wrap items-center gap-3">
+        <div v-if="items.length" class="text-sm text-gray-500">
+          共 {{ items.length }} 种物品
+        </div>
+        <button class="rounded-lg bg-blue-500 px-3 py-2 text-sm text-white disabled:opacity-50" :disabled="!currentAccountId" @click="showInteractionItems ? showInteractionItems = false : openInteractionItem()">
+          {{ showInteractionItems ? '收起互动道具' : '农场互动道具' }}
+        </button>
       </div>
     </div>
+
+    <FarmInteractionItemsPanel v-if="showInteractionItems" :initial-item-id="interactionItemId" />
 
     <div v-if="showInitialLoading" class="flex justify-center py-12">
       <div class="i-svg-spinners-90-ring-with-bg text-4xl text-blue-500" />
@@ -447,7 +463,7 @@ useIntervalFn(loadBag, 60000)
 
         <div class="flex-1" />
 
-        <template v-if="selectedCategory === 'fruit' || selectedCategory === 'all'">
+        <template v-if="selectedCategory === 'fruit' || selectedCategory === 'mutant' || selectedCategory === 'all'">
           <button
             class="rounded-lg px-3 py-1.5 text-sm font-medium transition"
             :class="batchMode
@@ -503,6 +519,14 @@ useIntervalFn(loadBag, 60000)
                 @click.stop="handleSellClick(item)"
               >
                 售
+              </button>
+              <button
+                v-if="itemType(item) === 23 && Number(item.id) !== 6001"
+                class="rounded bg-blue-500 px-1.5 py-0.5 text-[10px] text-white opacity-70 transition hover:opacity-100"
+                title="选择目标农场与土地后手动放置"
+                @click.stop="openInteractionItem(item)"
+              >
+                放
               </button>
               <button
                 v-if="canUse(item)"

@@ -1,9 +1,15 @@
 const { isElevatedRole } = require("../models/user-store");
+const { FRIEND_VIP_ENABLED } = require("../config/friend-vip");
 
 const DOG_INFO_HTTP_TIMEOUT_MS = 11 * 60 * 1000;
 
-/** 好友申请 / 好友号池是 VIP 功能：管理员以上放行，其余账号需要在卡密中心开通 VIP */
+/**
+ * 好友申请 / 好友号池 VIP 门禁。
+ * VIP 功能已通过 FRIEND_VIP_ENABLED（默认 false）禁用：关闭时对所有登录用户放行。
+ * 恢复时把 FRIEND_VIP_ENABLED 置 true 即可，校验逻辑原样保留。
+ */
 function requireFriendVip(req, res, next) {
+  if (!FRIEND_VIP_ENABLED) return next();
   const user = req.currentUser || {};
   if (user.vip === true || isElevatedRole(user.role)) return next();
   return res.status(403).json({
@@ -32,7 +38,8 @@ async function getFriendMetaByGid(provider, accountId) {
   let friends = [];
   try {
     if (provider && typeof provider.getFriends === "function") {
-      friends = (await provider.getFriends(accountId)) || [];
+      const result = await provider.getFriends(accountId);
+      friends = Array.isArray(result) ? result : (Array.isArray(result?.friends) ? result.friends : []);
     }
   } catch {}
 
@@ -84,6 +91,18 @@ function registerAdminFriendRoutes({
 }) {
   const access = { getAccountIdFromRequest, canAccessAccount };
 
+  app.get("/api/friends/options", async (req, res) => {
+    const accountId = getAccountOrRespond(req, res, access);
+    if (!accountId) return;
+
+    try {
+      const data = await provider.getFriendOptions(accountId, req.query.forceSync === "true");
+      res.json({ ok: true, data });
+    } catch (error) {
+      sendProviderError(res, error);
+    }
+  });
+
   app.get("/api/friends", async (req, res) => {
     const accountId = getAccountOrRespond(req, res, {
       ...access,
@@ -94,7 +113,11 @@ function registerAdminFriendRoutes({
     try {
       const forceSync = req.query.forceSync === "true";
       const data = await provider.getFriends(accountId, forceSync);
-      res.json({ ok: true, data });
+      // Preserve the public array payload for existing API consumers.
+      const friends = Array.isArray(data) ? data : (Array.isArray(data?.friends) ? data.friends : undefined);
+      res.json({ ok: data?.failed !== true, data: friends,
+        qqSyncDiagnostics: data?.qqSyncDiagnostics || null,
+        ...(data?.failed ? { error: data.error } : {}) });
     } catch (error) {
       sendProviderError(res, error);
     }
@@ -679,4 +702,4 @@ function registerAdminFriendRoutes({
   });
 }
 
-module.exports = { registerAdminFriendRoutes };
+module.exports = { registerAdminFriendRoutes, requireFriendVip };

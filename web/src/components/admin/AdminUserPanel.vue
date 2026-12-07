@@ -90,7 +90,7 @@ function openEdit(user: User) {
     password: '',
     role: user.role === 'super_admin' ? 'super_admin' : 'user',
     // -1 表示不限额度，原样回填，避免编辑时被悄悄改成 99
-    accountLimit: user.accountLimit ?? 2,
+    accountLimit: user.baseAccountLimit ?? user.accountLimit ?? 2,
     expiresAt: user.subscription?.expiresAt
       ? new Date(user.subscription.expiresAt).toISOString().slice(0, 16)
       : '',
@@ -453,8 +453,6 @@ defineExpose({ load })
             <div class="flex items-center gap-2">
               <input id="user-permanent" v-model="form.isPermanent" type="checkbox" class="accent-primary">
               <label for="user-permanent" class="text-xs text-gray-600 dark:text-gray-300">永久有效</label>
-              <input id="user-vip" v-model="form.vip" type="checkbox" class="accent-primary ml-4">
-              <label for="user-vip" class="text-xs text-gray-600 dark:text-gray-300">VIP 权限（好友申请）</label>
             </div>
             <div v-if="!form.isPermanent">
               <label class="mb-1 block text-xs text-gray-500">到期时间</label>

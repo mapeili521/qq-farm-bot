@@ -18,12 +18,26 @@ export interface Account {
   /** 创建者/绑定用户（后端归一化字段，优先 owner，兼容旧数据回落 username） */
   owner?: string
   platform?: string
+  loginType?: string
   running?: boolean
   online?: boolean
+  workerAlive?: boolean
+  connectionState?: 'connecting' | 'online' | 'reconnecting' | 'offline' | 'stopping'
+  connecting?: boolean
+  reconnecting?: boolean
   hasWxCredential?: boolean
   credentialExpireAt?: number
   credentialValidityHours?: number
   // Add other fields as discovered
+}
+
+export interface HarAccountPayload {
+  id?: string
+  name: string
+  code: string
+  platform: 'qq' | 'wx'
+  loginType: 'har'
+  knownFriendGids: string[]
 }
 
 export interface RefreshWxCodesResult {

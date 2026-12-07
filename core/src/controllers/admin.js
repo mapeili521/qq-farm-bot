@@ -22,6 +22,8 @@ const {
   getDefaultSystemConfig,
 } = require("../config/config");
 const { getDataFile, getResourcePath } = require("../config/runtime-paths");
+const { registerAdminGameResourceRoutes } = require('./admin-game-resource-routes');
+const { BUILTIN, getActiveVersion, VERSION_PATTERN, imageFile, withResourceVersion } = require('../config/game-resources');
 const store = require("../models/store");
 const { addOrUpdateAccount, deleteAccount } = store;
 const { findAccountByRef } = require("../services/account-resolver");
@@ -34,6 +36,7 @@ const {
   registerAdminAccountRuntimeRoutes,
 } = require("./admin-account-runtime-routes");
 const { registerAdminAccountRoutes } = require("./admin-account-routes");
+const { registerLoginFeatureFlagsRoutes } = require("./login-feature-flags-routes");
 const { registerAdminAnalyticsRoutes } = require("./admin-analytics-routes");
 const {
   createAdminAccountAccess,
@@ -56,6 +59,8 @@ const {
 const { registerAdminFriendRoutes } = require("./admin-friend-routes");
 const { registerAdminIllustratedRoutes } = require("./admin-illustrated-routes");
 const { registerAdminRanchRoutes } = require("./admin-ranch-routes");
+const { registerMobileRanchCompatRoutes } = require("./mobile-ranch-compat");
+const { registerMobileCatalogCompatRoutes } = require("./mobile-catalog-compat");
 const { registerAdminPetRoutes } = require("./admin-pet-routes");
 const {
   registerAdminPlantBlacklistRoutes,
@@ -64,6 +69,7 @@ const { registerAdminProxyRoutes } = require("./admin-proxy-routes");
 const { registerAdminPublicInfoRoutes } = require("./admin-public-info-routes");
 const { registerAdminQrLoginRoutes } = require("./admin-qr-login-routes");
 const { registerAdminNapcatLoginRoutes } = require("./admin-napcat-login-routes");
+const { registerMobileLoginCompatRoutes } = require("./mobile-login-compat");
 const { createAdminRouteHelpers } = require("./admin-route-helpers");
 const { registerAdminSettingsRoutes } = require("./admin-settings-routes");
 const { registerAdminMailerRoutes } = require("./admin-mailer-routes");
@@ -71,6 +77,9 @@ const { registerAdminFriendPoolRoutes } = require("./admin-friend-pool-routes");
 const { registerAdminAutoImportRoutes } = require("./admin-auto-import-routes");
 const { registerAdminLogRoutes } = require("./admin-log-routes");
 const { registerAdminShopRoutes } = require("./admin-shop-routes");
+const { registerAdminExtraShopRoutes } = require('./admin-extra-shop-routes');
+const { registerAdminCloseFriendRoutes } = require('./admin-close-friend-routes');
+const { registerAdminFarmInteractionItemRoutes } = require('./admin-farm-interaction-item-routes');
 const { createAdminSessionManager } = require("./admin-session-manager");
 const { registerAdminSystemRoutes } = require("./admin-system-routes");
 const { registerAdminUserRoutes } = require("./admin-user-routes");
@@ -225,19 +234,26 @@ function registerRequestTimeoutGuard(expressApp) {
   expressApp.use((req, res, next) => {
     if (req.path === "/api/health") return next();
 
+    const timeoutMs = req.method === 'POST' && req.path === '/api/giftcode/redeem'
+      ? 300000
+      : req.method === 'POST' && /^\/api\/(?:close-friends|farm-items)\//.test(req.path)
+        ? 150000
+        : HTTP_REQUEST_TIMEOUT_MS;
+    res.locals.requestDeadlineAt = Date.now() + timeoutMs;
     // Active API work has its own deadline; do not let the 30s idle-socket
     // safeguard close a valid long-running request before this JSON response.
-    req.socket?.setTimeout(HTTP_REQUEST_TIMEOUT_MS + 1000);
+    req.socket?.setTimeout(timeoutMs + 1000);
     const timeout = setTimeout(() => {
       if (res.headersSent || res.writableEnded || res.destroyed) return;
       res.locals.requestTimedOut = true;
       res.status(503).json({
         ok: false,
-        error: `请求处理超时：${req.method} ${req.path}，已等待 ${HTTP_REQUEST_TIMEOUT_MS / 1000} 秒；操作结果尚未确认，请先刷新核对再决定是否重试`,
+        error: `请求处理超时：${req.method} ${req.path}，已等待 ${timeoutMs / 1000} 秒；操作结果尚未确认，请先刷新核对再决定是否重试`,
         code: "HTTP_REQUEST_TIMEOUT",
-        timeoutMs: HTTP_REQUEST_TIMEOUT_MS,
+        timeoutMs,
+        ...(req.method === 'POST' ? { outcomeUnknown: true } : {}),
       });
-    }, HTTP_REQUEST_TIMEOUT_MS);
+    }, timeoutMs);
 
     res.on("finish", () => clearTimeout(timeout));
     res.on("close", () => clearTimeout(timeout));
@@ -434,6 +450,21 @@ function startAdminServer(dataProvider) {
 
   const webDist = path.join(__dirname, "../../../web/dist");
   configureCorsMiddleware(app);
+  app.get('/game-config/v/:version/*', (req, res) => {
+    const { version, 0: name } = req.params;
+    const file = VERSION_PATTERN.test(version) && imageFile(name, version);
+    if (!file || !fs.existsSync(file)) return res.sendStatus(404);
+    return res.sendFile(file, { immutable: true, maxAge: '1y' });
+  });
+  app.use('/game-config', (req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    let name;
+    try { name = decodeURIComponent(req.path.slice(1)); } catch { return res.sendStatus(400); }
+    const file = imageFile(name, getActiveVersion()) || imageFile(name, BUILTIN);
+    if (!file || !fs.existsSync(file)) return next();
+    res.setHeader('Cache-Control', 'no-cache');
+    return res.sendFile(file);
+  });
   configureStaticAssets(app, webDist);
   app.use(
     "/game-config",
@@ -503,6 +534,12 @@ function startAdminServer(dataProvider) {
   });
   registerHealthRoute(app);
   registerAuthGate(app, requireAdminToken);
+  app.use('/api', (req, res, next) => withResourceVersion(next));
+  app.get('/api/game-resources/version', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ resourceVersion: getActiveVersion() });
+  });
+  const stopGameResourcePolling = registerAdminGameResourceRoutes({ app, requireAdminRole, logger: adminLogger });
   registerRequestTimeoutGuard(app);
   registerAdminPublicInfoRoutes({
     app,
@@ -585,6 +622,14 @@ function startAdminServer(dataProvider) {
     canAccessAccount,
     sendProviderError,
   });
+  const extraFeatureRoutes = {
+    app,
+    getProvider: () => provider,
+    helpers: { ...adminRouteHelpers, ...adminAccountAccess },
+  };
+  registerAdminExtraShopRoutes(extraFeatureRoutes);
+  registerAdminCloseFriendRoutes(extraFeatureRoutes);
+  registerAdminFarmInteractionItemRoutes(extraFeatureRoutes);
   registerAdminActivityRoutes({
     app,
     provider,
@@ -597,6 +642,20 @@ function startAdminServer(dataProvider) {
     app,
     provider,
     adminLogger,
+    getAccountIdFromRequest,
+    canAccessAccount,
+    sendProviderError,
+  });
+  registerMobileCatalogCompatRoutes({
+    app,
+    provider,
+    getAccountIdFromRequest,
+    canAccessAccount,
+    sendProviderError,
+  });
+  registerMobileRanchCompatRoutes({
+    app,
+    provider,
     getAccountIdFromRequest,
     canAccessAccount,
     sendProviderError,
@@ -669,6 +728,7 @@ function startAdminServer(dataProvider) {
 
   registerAdminLogRoutes({
     app,
+    provider,
     requireAdminRole,
     sendProviderError,
   });
@@ -684,7 +744,6 @@ function startAdminServer(dataProvider) {
     getRuntimeConfig,
     updateRuntimeConfig,
   });
-  adminLogger.info("抓包服务默认关闭，未随管理面板启动运行");
   registerAdminCaptureRoutes({
     app,
     store,
@@ -699,6 +758,12 @@ function startAdminServer(dataProvider) {
     stopEmbeddedCaptureService,
     updateRuntimeConfig,
   });
+  // 抓包服务随管理面板一起启动：配置为启用 + 嵌入模式时直接拉起。
+  // 否则重启后嵌入式抓包核心为空，面板会一直显示「已关闭」并禁用测试连接，
+  // 直到用户重新保存一次抓包配置才能恢复。
+  if (!startEmbeddedCaptureService()) {
+    adminLogger.info("抓包服务默认关闭，未随管理面板启动运行");
+  }
   registerAdminCurrentUserRoutes({
     app,
     requireAdminToken,
@@ -715,6 +780,7 @@ function startAdminServer(dataProvider) {
   });
   // 登录页「账号续费」：未登录也能用「账号 + 卡密」给过期账号续费
   registerPublicRenewRoutes({ app });
+  registerLoginFeatureFlagsRoutes({ app, store, requireAdminRole });
   registerAdminAccountRoutes({
     app,
     provider,
@@ -733,7 +799,9 @@ function startAdminServer(dataProvider) {
     updateRuntimeConfig,
   });
   registerAdminQrLoginRoutes({ app });
-  registerAdminNapcatLoginRoutes({ app });
+  registerAdminNapcatLoginRoutes({ app, getAccountsForUser });
+  // App（farm-mobile）扫码登录任务：snake_case 任务协议 + /qr 出图，与网页面板路由并存
+  registerMobileLoginCompatRoutes({ app, requireAdminToken });
   registerAdminProxyRoutes({ app, logger: adminLogger });
   registerAdminYYBRoutes({ app, store });
 
@@ -938,6 +1006,7 @@ function startAdminServer(dataProvider) {
   const { startNapcatMaintenance, stopNapcatMaintenance } = require("../services/napcat-maintenance");
   startNapcatMaintenance(napcatLogin);
   server.once("close", stopNapcatMaintenance);
+  server.once("close", stopGameResourcePolling);
   configureHttpServerTimeouts(server);
   trackHttpConnections(server);
 

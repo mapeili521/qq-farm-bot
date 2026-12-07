@@ -2,6 +2,7 @@
 import { storeToRefs } from 'pinia'
 import { computed, ref, watch } from 'vue'
 import ConfirmModal from '@/components/ConfirmModal.vue'
+import { useGameResourceRefresh } from '@/composables/useGameResourceRefresh'
 import CollectionsPanel from '@/components/illustrated/CollectionsPanel.vue'
 import IllustratedItemCard from '@/components/illustrated/IllustratedItemCard.vue'
 import MutationCatalogPanel from '@/components/illustrated/MutationCatalogPanel.vue'
@@ -20,7 +21,7 @@ const illustratedStore = useIllustratedStore()
 const toast = useToastStore()
 
 const { currentAccountId } = storeToRefs(accountStore)
-const { items, summary, loading, buying, error, userLevel } = storeToRefs(illustratedStore)
+const { items, summary, loading, buying, error, userLevel, level, currentScore, nextScore } = storeToRefs(illustratedStore)
 
 const filter = ref<'all' | 'unlocked' | 'locked'>('all')
 const illustratedType = ref(1)
@@ -144,6 +145,8 @@ async function refreshList(force = true) {
   await illustratedStore.fetchList(currentAccountId.value, force, illustratedType.value)
 }
 
+useGameResourceRefresh(() => refreshList(false), () => !!currentAccountId.value && !isRanchBook.value && isIllustratedMode.value && !loading.value && !buying.value)
+
 async function buySeed(item: any) {
   if (isRanchBook.value || !currentAccountId.value || !item.goodsId)
     return
@@ -219,7 +222,13 @@ watch([currentAccountId, illustratedType, isRanchBook], () => {
               {{ summary.canBuy }} 可购买
             </span>
             <span class="h-8 flex items-center rounded-lg bg-amber-50 px-3 text-xs text-amber-700 dark:bg-amber-900/20 dark:text-amber-300">
-              Lv.{{ userLevel }}
+              账号 Lv.{{ userLevel }}
+            </span>
+            <span class="h-8 flex items-center rounded-lg bg-violet-50 px-3 text-xs text-violet-700 dark:bg-violet-900/20 dark:text-violet-300">
+              {{ level === null ? '图鉴等级未确认' : `图鉴 Lv.${level}` }}
+            </span>
+            <span class="h-8 flex items-center rounded-lg bg-violet-50 px-3 text-xs text-violet-700 dark:bg-violet-900/20 dark:text-violet-300">
+              积分 {{ currentScore === null ? '—' : currentScore.toLocaleString('zh-CN') }} / {{ nextScore === null ? '—' : nextScore.toLocaleString('zh-CN') }}
             </span>
           </div>
         </div>

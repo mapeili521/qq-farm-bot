@@ -1,14 +1,16 @@
+const { readResourceJson, resourceObject, resourceMap, imageUrl } = require('../config/game-resources');
 const path = require('node:path');
 const { readJsonFile, writeJsonFileAtomic } = require('./json-db');
 const { ranchOperationDetails, ranchOperationModule } = require('./ranch-operation-log');
 const { ranchLevel, upgradeBlockReason } = require('./ranch-upgrade');
 const { createRanchProtocol, ANIMAL_STAGE_LABELS } = require('./ranch-protocol');
 const { ranchSession } = require('./ranch-session');
-const config = require('../gameConfig/RanchConfig.json');
+const { isRanchAutomationEvent } = require('./ranch-automation-events');
+const config = resourceObject('RanchConfig.json');
 const { getAnimalVisual, getFacilityVisual } = require('./ranch-visuals');
 const { getItemImageById } = require('../config/gameConfig');
-const shopConfig = require('../gameConfig/RanchShopConfig.json');
-const goodsMap = new Map(shopConfig.MCGoods.map(row => [String(row.id), row]));
+const shopConfig = resourceObject('RanchShopConfig.json');
+const goodsMap = resourceMap('RanchShopConfig.json', value => new Map(value.MCGoods.map(row => [String(row.id), row])));
 // 解锁棚是入栏/生产的前置条件：这些开关任一开启都允许自动解锁待解锁的棚。
 const UPGRADE_AUTOMATION_KEYS = Object.freeze(['autoUpgradeRanch', 'autoUpgradeFacilities', 'autoPlace', 'autoProduce']);
 const CAPABILITIES = Object.freeze({ connect: false, disconnect: false, claimTask: true, collect: true, clean: true, place: true, produce: true, harvest: true, addFeed: true, submitOrder: true, refreshOrder: true, claimIllustrated: true, claimWeight: true, dailyBenefit: true, buy: true, exchange: true, friendActions: true, sell: true, useCan: true, visitors: true, feedAnimal: true, activateFacility: true, upgradeBuilding: true, completeUpgrade: true, buildingEdit: false, landUnlock: false });
@@ -18,13 +20,13 @@ const { createRanchScheduler, inGroup, hasEnabledAutomation } = require('./ranch
 const { createRanchDailyBenefit } = require('./ranch-daily-benefit');
 const benefitSchedule = require('./ranch-benefit-schedule');
 const { runRanchExtraAutomation, assertAutomationPolicy, createInteractionQuota } = require('./ranch-automation');
-const itemMap = new Map(config.MCItemInfo.map(row => [String(row.id), row]));
-const animalIcons = require('../gameConfig/RanchAnimalIcons.json');
-const ranchItemImage = id => animalIcons[String(id)]?.[1] || (String(id) === '7002' ? '/game-config/ranch-icons/poop.png' : getItemImageById(id));
+const itemMap = resourceMap('RanchConfig.json', value => new Map(value.MCItemInfo.map(row => [String(row.id), row])));
+const animalIcons = resourceObject('RanchAnimalIcons.json');
+const ranchItemImage = id => imageUrl(animalIcons[String(id)]?.[1]) || (String(id) === '7002' ? '/game-config/ranch-icons/poop.png' : getItemImageById(id));
 const SHOP_RESOURCE_IDS = [1007, 1008, 1002, 1004, 7002];
 const ANIMAL_PHASE_DURATION_FIELDS = Object.freeze({ 1: 'infant_sec', 2: 'grow_sec', 3: 'product_round_sec', 4: 'mature_sec' });
-const animalMap = new Map(config.MCAnimalConfig.map(row => [String(row.id), row]));
-const facilityMap = new Map(config.MCFacilityConfig.map(row => [String(row.facility_id), row]));
+const animalMap = resourceMap('RanchConfig.json', value => new Map(value.MCAnimalConfig.map(row => [String(row.id), row])));
+const facilityMap = resourceMap('RanchConfig.json', value => new Map(value.MCFacilityConfig.map(row => [String(row.facility_id), row])));
 const ACTION_NAMES = Object.freeze({ claimTask: '领取牧场任务奖励', visitFriend: '查看好友牧场', steal: '偷取好友产物', friendProduce: '帮好友生产', help: '帮助清理', stroke: '照料好友动物', putHazard: '放蚊子', sell: '出售牧场产物', useCan: '装填罐头', collect: '收集产物', clean: '清理灾害', place: '放入幼崽', produce: '开始生产', harvest: '收获动物', addFeed: '补充牧草', submitOrder: '提交订单', refreshOrder: '刷新订单', claimIllustrated: '图鉴领奖', claimWeight: '重量积分领奖', dailyBenefit: '领取每日福利', buy: '购买商品', exchange: '兑换商品', feedAnimal: '使用罐头容器', activateFacility: '解锁棚', upgradeBuilding: '升级设施', completeUpgrade: '完成设施升级' });
 const camel = key => key.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
 function camelize(value) {
@@ -164,6 +166,14 @@ function createRanchService({ rpc, send, session = ranchSession, getUserState, g
         }, 2000);
     }
     const dailyBenefitCache = { day: '', at: 0, state: null };
+    let lastBenefitUnavailable = null;
+    function logDailyBenefitUnavailable(reason) {
+        const accountId = String(getUserState().gid || '');
+        const day = dayKey();
+        if (lastBenefitUnavailable?.accountId === accountId && lastBenefitUnavailable.day === day && lastBenefitUnavailable.reason === reason && now() - lastBenefitUnavailable.at < 30 * 60000) return;
+        lastBenefitUnavailable = { accountId, day, reason, at: now() };
+        log('牧场', `每日福利暂不领取：${reason}`, { scene: 'ranch', module: 'ranch', event: 'dailyBenefit', trigger: 'automatic', result: 'skipped', reason });
+    }
     const dayKey = () => new Date(now() + 8 * 3600000).toISOString().slice(0, 10);
     let operationsDate = dayKey();
     function syncOperationsDay() {
@@ -271,6 +281,17 @@ function createRanchService({ rpc, send, session = ranchSession, getUserState, g
     const QQ_RANCH_FRIEND_BATCH_SIZE = 35;
     const FRIEND_DETAILS_CACHE_TTL_MS = 30 * 1000;
     let friendDetailsCache;
+    let friendOptionsCache;
+    function rememberFriendOptions(friends, epoch, self, platform) {
+        friendOptionsCache = { friends: friends.map(row => ({ gid: String(row.gid),
+            avatar_url: row.avatar_url, big_farm_level: row.big_farm_level })), epoch, self, platform, at: now() };
+    }
+    function getCachedFriendOptions() {
+        const cached = friendOptionsCache;
+        if (!cached || cached.epoch !== session.getEpoch?.() || cached.self !== String(getUserState().gid)
+            || cached.platform !== getPlatform() || now() - cached.at > 30 * 60 * 1000) return [];
+        return cached.friends.map(row => ({ ...row }));
+    }
     async function readFriends({ scan, checkpoint = () => true, host } = {}) {
         const self = String(getUserState().gid);
         const epoch = session.getEpoch?.();
@@ -311,7 +332,11 @@ function createRanchService({ rpc, send, session = ranchSession, getUserState, g
                 }
             };
             collect(direct, all.game_friends || []);
-            if (direct.size || !seeds.length) return { friends: [...direct.values()], blocked_players: blockedPlayers };
+            if (direct.size || !seeds.length) {
+                const friends = [...direct.values()];
+                if (!host) rememberFriendOptions(friends, epoch, self, platform);
+                return { friends, blocked_players: blockedPlayers };
+            }
             const gids = seeds.filter(gid => !blocked.has(gid));
             if (host && !gids.includes(host)) return { friends: [], blocked_players: blockedPlayers };
             if (!host && friendDetailsCache?.key === key && now() - friendDetailsCache.at < FRIEND_DETAILS_CACHE_TTL_MS) {
@@ -333,7 +358,10 @@ function createRanchService({ rpc, send, session = ranchSession, getUserState, g
             if (current.offset < current.gids.length && !checkpoint(true)) return null;
         }
         const friends = [...current.friends.values()];
-        if (!host) friendDetailsCache = { key, friends, at: now() };
+        if (!host) {
+            friendDetailsCache = { key, friends, at: now() };
+            rememberFriendOptions(friends, epoch, self, platform);
+        }
         if (scan) scan.current = null;
         return { friends, blocked_players: current.blockedPlayers };
     }
@@ -804,7 +832,7 @@ function createRanchService({ rpc, send, session = ranchSession, getUserState, g
                 }
                 const exp = items.filter(i => String(i.id) === '1102').reduce((sum, i) => sum + BigInt(i.count), 0n);
                 if (exp > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('牧场经验超出安全计算范围');
-                const levels = require('../gameConfig/RanchLevel.json');
+                const levels = readResourceJson('RanchLevel.json');
                 const current = levels.find(row => row.level === level);
                 const next = levels.find(row => row.level === level + 1);
                 return { name: user.name, avatar: user.avatar, level, exp: String(exp),
@@ -875,7 +903,14 @@ function createRanchService({ rpc, send, session = ranchSession, getUserState, g
     return { connect, disconnect, action, getResource,
         getStatus, getOperationStats,
         flushTotalOperations() { loadTotalOperations(); saveTotalOperationsNow(); },
+        getCachedFriendOptions,
         getAutomationSchedule() { return scheduler.status(scheduledSettings(), normalizePolicy(getSettings().ranch_policy)); },
+        noteAutomationEvent(event) {
+            if (!isRanchAutomationEvent(event) || !getUserState().gid) return false;
+            if (planEpoch !== session.getEpoch?.()) { maturityPlan.reset(); continuations.clear(); scheduler.reset(); planEpoch = session.getEpoch?.(); }
+            scheduler.status(scheduledSettings(), normalizePolicy(getSettings().ranch_policy));
+            return scheduler.wake('farm');
+        },
         async tickAutomation() {
             observeDisabledDailyBenefit();
             if (planEpoch !== session.getEpoch?.()) { maturityPlan.reset(); continuations.clear(); scheduler.reset(); planEpoch = session.getEpoch?.(); }
@@ -1010,6 +1045,7 @@ function createRanchService({ rpc, send, session = ranchSession, getUserState, g
                     await runRanchExtraAutomation({
                         service: automationService, attempt, continuation: progress, hasCompleted: (payload, key) => progress.done.has(identity(payload, key)), onLimit: () => { yielded = true; }, settings: runSettings, rawSettings: settings, policy: () => normalizePolicy(getSettings().ranch_policy),
                         alive, goodsMap, accountId: getUserState().gid, now, serverNow, interactionQuota,
+                        onDailyBenefitUnavailable: logDailyBenefitUnavailable,
                         readFriendRoster: async () => {
                             const roster = await automationService.getResource('friends', {
                                 rosterScan: progress.friendRoster ||= {},

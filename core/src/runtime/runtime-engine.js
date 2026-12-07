@@ -12,6 +12,7 @@ const { createReloginReminderService } = require('./relogin-reminder');
 const { createRuntimeState } = require('./runtime-state');
 const { createWorkerManager } = require('./worker-manager');
 const { resourcePolicy } = require('./resource-policy');
+const { listHostedSessions, findAccountSession } = require('../session/ipc');
 
 function delay(ms) {
     return new Promise(resolve => setTimeout(resolve, Math.max(0, Number(ms) || 0)));
@@ -51,6 +52,107 @@ const OPERATION_KEYS = [
     'steal', 'helpWater', 'helpWeed', 'helpBug',
     'taskClaim', 'sell', 'upgrade', 'tongQiGift'
 ];
+
+// Keep real requests in flight until settlement, even after the reader deadline.
+const diagnosticCollections = new WeakMap();
+async function collectRuntimeDiagnostics({ workers, callWorkerApi, readThreadMemory, collectSystem, collectHost, mapLimited,
+    dataProvider, workerManager, globalLogs, accountLogs, runtimeMode, hostState = {},
+    identity = () => require('./diagnostic-identity').getDiagnosticIdentity(), now = Date.now,
+    monotonicNow = () => require('node:perf_hooks').performance.now(), deadlineMs = 8000, workerTimeoutMs = 2000 }) {
+    const sampleStartedAt = now();
+    const started = monotonicNow();
+    const realNow = () => require('node:perf_hooks').performance.now();
+    const deadline = realNow() + deadlineMs;
+    let state = diagnosticCollections.get(workers);
+    if (!state) { state = { components: new Map(), workers: new Map() }; diagnosticCollections.set(workers, state); }
+    const remaining = () => Math.max(0, deadline - realNow());
+    const wait = (promise, ms, reason) => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(Object.assign(new Error(reason), { diagnosticReason: reason })), Math.max(1, ms));
+        promise.then(value => { clearTimeout(timer); resolve(value); }, error => { clearTimeout(timer); reject(error); });
+    });
+    const componentErrors = [];
+    const entries = Object.entries(workers);
+    const read = async (component, fn) => {
+        try {
+            if (!remaining()) throw Object.assign(new Error('deadline'), { diagnosticReason: 'collection_deadline' });
+            if (state.components.has(component)) throw Object.assign(new Error('in flight'), { diagnosticReason: 'collection_in_flight' });
+            const probe = Promise.resolve().then(fn);
+            state.components.set(component, probe);
+            const cleanup = () => { if (state.components.get(component) === probe) state.components.delete(component); };
+            probe.then(cleanup, cleanup);
+            const value = await wait(probe, remaining(), 'collection_deadline');
+            if (value == null) throw new Error('diagnostic component unavailable');
+            return value;
+        }
+        catch (error) {
+            componentErrors.push({ component, code: 'LOCAL_COLLECTION_UNAVAILABLE', reason: error.diagnosticReason || 'unavailable' });
+            return null;
+        }
+    };
+    const mainPromise = read('main', () => readThreadMemory({ includeRss: true }));
+    const identityPromise = read('identity', identity);
+    const localCountsPromise = read('dataProvider', () => dataProvider.getLocalDiagnosticCounts?.() ?? null);
+    const managerPromise = read('workerManager', () => workerManager.getDiagnosticState?.() ?? null);
+    // Start all remote/local probes together: a slow host must not shift worker
+    // windows by seconds, nor should one component erase the remaining evidence.
+    const systemPromise = read('system', collectSystem);
+    const hostPromise = collectHost ? read('host', collectHost) : Promise.resolve({ enabled: false });
+    const workerPromise = mapLimited(entries, 4, async ([accountId, worker]) => {
+        const requestStartedAt = now();
+        const requestStart = monotonicNow();
+        const base = { accountId, generation: worker.generation,
+            runtimeMode: runtimeMode === 'fork' ? 'fork' : 'thread',
+            pendingRequests: worker.requests ? worker.requests.size : 0,
+            sampleStartedAt: requestStartedAt, queueWaitMs: Math.max(0, requestStart - started) };
+        const finish = result => ({ ...result, sampleCompletedAt: now(),
+            durationMs: Math.max(0, monotonicNow() - requestStart), requestLatencyMs: Math.max(0, monotonicNow() - requestStart) });
+        if (worker.stopping) return finish({ ...base, partial: true, reason: 'stopping', errorCode: 'DIAGNOSTIC_STOPPING' });
+        const partial = reason => finish({ ...base, partial: true, reason, errorCode: 'DIAGNOSTIC_' + reason.toUpperCase() });
+        if (!remaining()) return partial('collection_deadline');
+        if (state.workers.has(worker)) return partial('collection_in_flight');
+        if (state.workers.size >= 4) return partial('collection_busy');
+        try {
+            const timeoutMs = Math.max(1, Math.min(workerTimeoutMs, remaining()));
+            const probe = Promise.resolve().then(() => callWorkerApi(accountId, 'getMemoryDiagnostics', { _timeoutMs: timeoutMs }));
+            state.workers.set(worker, probe);
+            const cleanup = () => { if (state.workers.get(worker) === probe) state.workers.delete(worker); };
+            probe.then(cleanup, cleanup);
+            const result = await wait(probe, timeoutMs, timeoutMs < workerTimeoutMs ? 'collection_deadline' : 'worker_timeout');
+            if (workers[accountId] !== worker) return finish({ ...base, partial: true, reason: 'worker_replaced',
+                observedGeneration: workers[accountId]?.generation ?? null, errorCode: 'DIAGNOSTIC_WORKER_REPLACED' });
+            if (!result || typeof result !== 'object') return finish({ ...base, partial: true, reason: 'unsupported', errorCode: 'DIAGNOSTIC_UNSUPPORTED' });
+            const componentErrors = (Array.isArray(result.componentErrors) ? result.componentErrors : []).slice(0, 12)
+                .filter(error => error && ['memory', 'network', 'work', 'scene', 'runtime', 'caches', 'schedulers'].includes(error.component))
+                .map(error => ({ component: error.component, code: 'LOCAL_COLLECTION_UNAVAILABLE' }));
+            if (!result.memory && !componentErrors.some(error => error.component === 'memory')) componentErrors.push({ component: 'memory', code: 'LOCAL_COLLECTION_UNAVAILABLE' });
+            const collection = Object.fromEntries(['sampleStartedAt', 'sampleCompletedAt', 'durationMs']
+                .map(key => [key, Number.isFinite(result[key]) && result[key] >= 0 ? result[key] : null]));
+            return finish({ ...result, ...base, collection, partial: result.partial === true || componentErrors.length > 0,
+                componentErrors, errorCode: componentErrors.length ? 'DIAGNOSTIC_COMPONENT_UNAVAILABLE' : null });
+        } catch (error) {
+            if (error.diagnosticReason) return partial(error.diagnosticReason);
+            const details = require('../session/ipc').diagnosticError(error);
+            return finish({ ...base, partial: true, ...details });
+        }
+    });
+    let [system, host, workerSamples, main, diagnosticIdentity, localCounts, manager] = await Promise.all([systemPromise, hostPromise, workerPromise, mainPromise, identityPromise, localCountsPromise, managerPromise]);
+    if (!system) system = { partial: true, reason: 'unavailable', errorCode: 'DIAGNOSTIC_COMPONENT_UNAVAILABLE' };
+    if (!host) host = { partial: true, reason: 'unavailable', errorCode: 'DIAGNOSTIC_COMPONENT_UNAVAILABLE', main: null, counts: null, sessions: [] };
+    if (host.hostInstanceId) {
+        host = { ...host, previousHostInstanceId: hostState.instanceId || null,
+            hostChanged: Boolean(hostState.instanceId && hostState.instanceId !== host.hostInstanceId) };
+        hostState.instanceId = host.hostInstanceId;
+    }
+    const sampleCompletedAt = now();
+    return { sampleStartedAt, sampleCompletedAt, durationMs: Math.max(0, monotonicNow() - started),
+        partial: componentErrors.length > 0 || workerSamples.some(item => item.partial) || host.partial === true || system.partial === true,
+        componentErrors,
+        sampling: { deadlineMs, deadlineReached: remaining() <= 0, inFlightWorkers: state.workers.size, workerConcurrency: 4, workerTimeoutMs, hostTimeoutMs: collectHost ? 5000 : null,
+            expectedWorkers: entries.length, completedWorkers: workerSamples.filter(row => row.memory).length,
+            partialWorkers: workerSamples.filter(row => row.partial).length },
+        backend: { role: 'backend', diagnosticIdentity, main, system, workers: workerSamples, manager, localCounts,
+            counts: { workers: entries.length, globalLogs: globalLogs.length, accountLogs: accountLogs.length } }, host };
+}
 
 /**
  * 创建运行时引擎
@@ -131,6 +233,7 @@ function createRuntimeEngine(options = {}) {
         workers,
         globalLogs,
         store,
+        userStore: require('../models/user-store'),
         log,
         addAccountLog,
         normalizeStatusForPanel,
@@ -163,14 +266,22 @@ function createRuntimeEngine(options = {}) {
 
     const {
         startWorker,
+        startAccountWorker,
+        assertAccountStartAllowed,
         stopWorker,
+        stopAccountWorker,
+        detachAllWorkers,
         restartWorker,
         callWorkerApi,
         getResourceStatus
     } = workerManager;
 
-    engine.startWorker = startWorker;
+    // 托管模式下用 startAccountWorker（附着已有宿主会话），否则用普通启动。
+    const managed = !!(processRef.env && processRef.env.FARM_SESSION_SOCKET);
+    const launchWorker = managed ? startAccountWorker : startWorker;
+    engine.startWorker = launchWorker;
     engine.restartWorker = restartWorker;
+    engine.detachAllWorkers = detachAllWorkers;
 
     // 创建数据提供器
     const dataProviderDeps = {
@@ -186,14 +297,27 @@ function createRuntimeEngine(options = {}) {
         addAccountLog,
         nextConfigRevision,
         broadcastConfigToWorkers,
-        startWorker,
-        stopWorker,
+        assertAccountStartAllowed,
+        startWorker: launchWorker,
+        stopWorker: managed ? stopAccountWorker : stopWorker,
         restartWorker,
         getResourceStatus,
         scheduleAutoCodeRefresh: autoCodeRefresh.scheduleAccount,
+        stopAutoCodeRefresh: autoCodeRefresh.stopAccount,
         refreshAccountCode: autoCodeRefresh.refreshAccountCode
     };
     const dataProvider = createDataProvider(dataProviderDeps);
+    const { createMemoryDiagnostics, readThreadMemory, mapLimited } = require('./memory-diagnostics');
+    const diagnosticHostState = {};
+    const memoryDiagnostics = createMemoryDiagnostics({ storageDir: require('../config/runtime-paths').getDataFile('diagnostics'), collect: () => collectRuntimeDiagnostics({
+        workers, callWorkerApi, readThreadMemory, mapLimited, dataProvider, workerManager, globalLogs, accountLogs, runtimeMode,
+        hostState: diagnosticHostState,
+        collectSystem: () => require('./system-memory-diagnostics').collectSystemMemoryDiagnostics(),
+        collectHost: managed ? () => require('../session/ipc').getHostedMemoryDiagnostics({ timeoutMs: 5000 }) : null,
+    }) });
+    dataProvider.sampleMemoryDiagnostics = memoryDiagnostics.sample;
+    dataProvider.getMemoryDiagnostics = options => memoryDiagnostics.report(options);
+    dataProvider.getMemoryDiagnosticsSummary = () => memoryDiagnostics.report({ summary: true });
 
     // 绑定全局日志事件
     runtimeEvents.on('log', (entry) => {
@@ -242,11 +366,16 @@ function createRuntimeEngine(options = {}) {
                         accountId: String(acc.id), accountName: acc.name
                     });
                 }
-                if (acc.platform === 'wx' && acc.loginBuffer) {
-                    const refreshed = await autoCodeRefresh.refreshAccountCode(acc.id, 'startup');
-                    if (!refreshed) startWorker(acc);
-                } else {
-                    startWorker(acc);
+                try {
+                    assertAccountStartAllowed(acc);
+                    if (acc.platform === 'wx' && acc.loginBuffer) {
+                        const refreshed = await autoCodeRefresh.refreshAccountCode(acc.id, 'startup');
+                        if (!refreshed) await launchWorker(acc);
+                    } else {
+                        await launchWorker(acc);
+                    }
+                } catch (error) {
+                    log('系统', `账号 ${acc.name || acc.id} 启动被阻止: ${error.message}`, { accountId: String(acc.id) });
                 }
                 launchedInBatch += 1;
                 if (launchedInBatch >= resourcePolicy.workerStartConcurrency) {
@@ -287,14 +416,36 @@ function createRuntimeEngine(options = {}) {
             }
         }
 
-        if (shouldAutoStart) {
+        if (managed) {
+            // 托管模式：只接管宿主上已存在的会话，不重新跑登录流程。
+            let sessions = [];
+            try { sessions = await listHostedSessions(); } catch { /* 宿主暂不可用 */ }
+            const accounts = (store.getAccounts() || {}).accounts || [];
+            for (const account of accounts) {
+                const session = findAccountSession(sessions || [], account);
+                if (session || shouldAutoStart) {
+                    try { await launchWorker(account); }
+                    catch (error) {
+                        log('系统', `账号 ${account.name || account.id} 启动被阻止: ${error.message}`, { accountId: String(account.id) });
+                    }
+                }
+            }
+        } else if (shouldAutoStart) {
             await startAllAccounts();
         }
         autoCodeRefresh.rescheduleAll();
+        memoryDiagnostics.start();
     }
 
     /** 停止所有账号 */
     function stopAllAccounts() {
+        if (managed) {
+            void Promise.all(Object.keys(workers).map(id => {
+                const acc = (store.getAccounts() || {}).accounts?.find(a => String(a.id) === String(id)) || { id };
+                return Promise.resolve(stopAccountWorker(acc));
+            }));
+            return;
+        }
         for (const id of Object.keys(workers)) {
             stopWorker(id);
         }
@@ -310,13 +461,15 @@ function createRuntimeEngine(options = {}) {
         startAllAccounts,
         stopAllAccounts,
         broadcastConfigToWorkers,
-        startWorker,
-        stopWorker,
+        assertAccountStartAllowed,
+        startWorker: launchWorker,
+        stopWorker: managed ? stopAccountWorker : stopWorker,
         restartWorker,
+        detachAllWorkers,
         callWorkerApi,
         log,
         addAccountLog
     };
 }
 
-module.exports = { createRuntimeEngine, _test: { applySessionUptime } };
+module.exports = { createRuntimeEngine, _test: { applySessionUptime, collectRuntimeDiagnostics } };

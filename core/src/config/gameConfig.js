@@ -2,6 +2,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { filterInvalidPlants, isInvalidPlant, isInvalidSeedId } = require('./invalidPlants');
 const { getResourcePath } = require('./runtime-paths');
+const { getActiveVersion, resourceFile, imageUrl, readResourceJson } = require('./game-resources');
+let loadedVersion;
 
 // 等级经验配置
 let roleLevelConfig = null;
@@ -22,7 +24,7 @@ const seedImageMap = new Map();      // seedId/itemId → imageUrl
 const seedAssetImageMap = new Map(); // assetName → imageUrl
 const plantPhaseImageMap = new Map();// assetName → { phase: imageUrl }
 let plantPhaseManifestPath = '';
-let plantPhaseManifestMtimeMs = -1;
+let plantPhaseManifestSignature = '';
 const skinDetailImageMap = new Map();// itemId → skinDetailImageUrl
 
 // 外部素材提供者（活动插件）。目录约定：
@@ -33,6 +35,10 @@ const skinDetailImageMap = new Map();// itemId → skinDetailImageUrl
 // 宿主目录优先，provider 只补充缺失内容。
 const externalGameConfigProviders = [];
 const staticItemInfoMap = new Map([
+    [1032, { id: 1032, name: '蜜薯', type: 19 }],
+    [1033, { id: 1033, name: '福气币', type: 19 }],
+    [204013, { id: 204013, name: '七彩花弦' }],
+    [101627, { id: 101627, name: '福气金豆礼包' }],
     [6001, { id: 6001, name: '烟花·玉兔望月', type: 23, can_use: 1 }],
     [204010, { id: 204010, name: '玉兔邀月' }],
     [90042, { id: 90042, name: '稚萌熊熊' }],
@@ -48,9 +54,18 @@ const staticItemInfoMap = new Map([
     [5006, { id: 5006, name: '乌云使坏瓶' }],
     [2159, { id: 2159, name: '雨落成诗头像框' }],
     [100003, { id: 100003, name: '化肥礼包' }],
+    // 红薯种植参数来自成品 EventPlants；保留物品展示的兜底映射。
+    [20307, { id: 20307, name: '红薯种子', type: 5, asset_name: 'Crop_307' }],
+    [40307, { id: 40307, name: '红薯', type: 6, asset_name: 'Crop_307' }],
+    [1040307, { id: 1040307, name: '黄金·红薯', type: 17, asset_name: 'gold/Crop_307' }],
 ]);
 const ranchItemIcons = require('../gameConfig/RanchItemIcons.json');
 const staticItemImageMap = new Map([
+    [1033, '/activity/sweet-potato/coin.png'],
+    [204013, '/activity/sweet-potato/flowers.png'],
+    [101627, '/activity/sweet-potato/gift.png'],
+    [1032, '/activity/sweet-potato/honey.png'],
+    [20307, '/activity/sweet-potato/seed.png'],
     [210041, '/activity/milk-tea/icon_wuding05.png'],
     [210042, '/activity/milk-tea/icon_men05.png'],
     [210043, '/activity/milk-tea/icon_chuang05.png'],
@@ -118,12 +133,12 @@ function mutantIconKey(value) {
 }
 
 /** 加载所有游戏配置文件 */
-function loadConfigs() {
+function loadConfigs(version = getActiveVersion()) {
     const basePath = getResourcePath('gameConfig');
 
     // 1. 加载等级经验表
     try {
-        const roleLevelPath = path.join(basePath, 'RoleLevel.json');
+        const roleLevelPath = resourceFile('RoleLevel.json', version);
         if (fs.existsSync(roleLevelPath)) {
             roleLevelConfig = JSON.parse(fs.readFileSync(roleLevelPath, 'utf8'));
             levelExpTable = [];
@@ -138,9 +153,9 @@ function loadConfigs() {
 
     // 2. 加载植物配置
     try {
-        const plantPath = path.join(basePath, 'Plant.json');
+        const plantPath = resourceFile('Plant.json', version);
         if (fs.existsSync(plantPath)) {
-            plantConfig = filterInvalidPlants(JSON.parse(fs.readFileSync(plantPath, 'utf8')));
+            plantConfig = filterInvalidPlants(readResourceJson('Plant.json', version));
             plantMap.clear();
             seedToPlant.clear();
             fruitToPlant.clear();
@@ -224,9 +239,9 @@ function loadConfigs() {
 
     // 3. 加载物品配置
     try {
-        const itemInfoPath = path.join(basePath, 'ItemInfo.json');
+        const itemInfoPath = resourceFile('ItemInfo.json', version);
         if (fs.existsSync(itemInfoPath)) {
-            itemInfoConfig = JSON.parse(fs.readFileSync(itemInfoPath, 'utf8'));
+            itemInfoConfig = readResourceJson('ItemInfo.json', version);
             itemInfoMap.clear();
             seedItemMap.clear();
             for (const item of itemInfoConfig) {
@@ -291,7 +306,7 @@ function loadConfigs() {
                         ...baseItem,
                         ...(existingFruitItem || {}),
                         id: fruitId,
-                        type: 4,
+                        type: Number(entry.fruit_type) || 4,
                         name,
                         asset_name: assetName,
                         rarity: Math.max(1, Number(existingFruitItem && existingFruitItem.rarity) || 3),
@@ -359,6 +374,7 @@ function loadConfigs() {
                 }
             }
         }
+        indexSeedImageDir(resourceFile('seed_images_named', version), '/game-config');
         indexSeedImageDir(path.join(basePath, 'seed_images_named'), '/game-config');
         for (const provider of externalGameConfigProviders) {
             indexSeedImageDir(path.join(provider.dir, 'assets', 'seed_images_named'), provider.urlPrefix || '/game-config');
@@ -369,8 +385,8 @@ function loadConfigs() {
     }
 
     // 5. 加载从官方 plant Bundle 导出的阶段图片
-    plantPhaseManifestPath = path.join(basePath, 'plant_images', 'manifest.json');
-    plantPhaseManifestMtimeMs = -1;
+    plantPhaseManifestPath = resourceFile('plant_images/manifest.json', version);
+    plantPhaseManifestSignature = '';
     loadPlantPhaseManifest(true);
 
     // 6. 加载装扮道具图片映射
@@ -403,7 +419,7 @@ function loadConfigs() {
 
     // 6. 加载变异效果配置
     try {
-        const mutantPath = path.join(basePath, 'MutantEffect.json');
+        const mutantPath = resourceFile('MutantEffect.json', version);
         if (fs.existsSync(mutantPath)) {
             mutantEffectConfig = JSON.parse(fs.readFileSync(mutantPath, 'utf8'));
             mutantEffectMap.clear();
@@ -427,6 +443,8 @@ function loadConfigs() {
     } catch (err) {
         console.warn('[配置] 加载 MutantEffect.json 失败:', err.message);
     }
+    loadedVersion = version;
+    mutantDisplaySourceMap = null;
 }
 
 /** 获取等级经验表 */
@@ -666,7 +684,8 @@ function getMappedSeedImage(id) {
 
 /** 根据种子ID获取图片 */
 function getSeedImageBySeedId(seedId) {
-    return getMappedSeedImage(seedId);
+    const mapped = readResourceJson('ItemImages.json', loadedVersion)[String(seedId)];
+    return imageUrl(mapped || getMappedSeedImage(seedId), loadedVersion);
 }
 
 /**
@@ -674,14 +693,27 @@ function getSeedImageBySeedId(seedId) {
  */
 function loadPlantPhaseManifest(force = false) {
     if (!plantPhaseManifestPath && externalGameConfigProviders.length === 0) return;
+    const manifests = [
+        { file: plantPhaseManifestPath, prefix: '/game-config' },
+        { file: path.join(getResourcePath('gameConfig'), 'plant_images', 'manifest.json'), prefix: '/game-config' },
+        ...externalGameConfigProviders.map(provider => ({
+            file: path.join(provider.dir, 'assets', 'plant_images', 'manifest.json'),
+            prefix: provider.urlPrefix || '/game-config',
+        })),
+    ].filter((entry, index, all) => entry.file && all.findIndex(other => other.file === entry.file) === index);
+    const signature = manifests.map(({ file, prefix }) => {
+        try {
+            const stat = fs.statSync(file);
+            return `${file}:${prefix}:${stat.mtimeMs}:${stat.size}`;
+        } catch {
+            return `${file}:${prefix}:missing`;
+        }
+    }).join('|');
+    if (!force && signature === plantPhaseManifestSignature) return;
     const nextMap = new Map();
-    let needsLoad = force;
     function mergeManifestFile(manifestPath, urlPrefix) {
         if (!manifestPath || !fs.existsSync(manifestPath)) return;
         try {
-            const stat = fs.statSync(manifestPath);
-            if (!force && stat.mtimeMs <= (plantPhaseManifestMtimeMs || 0)) return;
-            needsLoad = true;
             const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
             for (const [assetName, phases] of Object.entries(manifest)) {
                 if (!assetName) continue;
@@ -707,10 +739,8 @@ function loadPlantPhaseManifest(force = false) {
             console.warn(`[配置] 加载 plant_images manifest ${manifestPath} 失败: ${err.message}`);
         }
     }
-    mergeManifestFile(plantPhaseManifestPath, '/game-config');
-    for (const provider of externalGameConfigProviders) {
-        mergeManifestFile(path.join(provider.dir, 'assets', 'plant_images', 'manifest.json'), provider.urlPrefix || '/game-config');
-    }
+    // Active CDN mappings win; builtin and plugin manifests only fill missing assets/phases.
+    for (const { file, prefix } of manifests) mergeManifestFile(file, prefix);
     // manifest 没登记但磁盘上确有阶段图的作物（上游常见：新增图片忘更新清单），
     // 直接按目录补齐，避免面板显示「暂无阶段图」。
     function scanPhaseDir(plantImagesDir, urlPrefix) {
@@ -740,19 +770,10 @@ function loadPlantPhaseManifest(force = false) {
             if (Object.keys(phases).length > 0) nextMap.set(assetName, phases);
         }
     }
-    if (needsLoad) {
-        // plantPhaseManifestPath 指向 <gameConfig>/plant_images/manifest.json
-        if (plantPhaseManifestPath) scanPhaseDir(path.dirname(plantPhaseManifestPath), '/game-config');
-        for (const provider of externalGameConfigProviders) {
-            scanPhaseDir(path.join(provider.dir, 'assets', 'plant_images'), provider.urlPrefix || '/game-config');
-        }
-    }
-    if (!needsLoad) return;
+    for (const { file, prefix } of manifests) scanPhaseDir(path.dirname(file), prefix);
     plantPhaseImageMap.clear();
     for (const [assetName, phases] of nextMap) plantPhaseImageMap.set(assetName, phases);
-    try {
-        plantPhaseManifestMtimeMs = fs.existsSync(plantPhaseManifestPath) ? fs.statSync(plantPhaseManifestPath).mtimeMs : Date.now();
-    } catch { plantPhaseManifestMtimeMs = Date.now(); }
+    plantPhaseManifestSignature = signature;
     console.warn(`[配置] 已加载植物阶段映射 (${  plantPhaseImageMap.size  } 种)`);
 }
 
@@ -857,7 +878,9 @@ function getItemImageById(itemId) {
     const numericId = Number(itemId) || 0;
     if (numericId <= 0) return '';
 
-    const ranchImage = ranchItemIcons[String(numericId)];
+    const mappedImage = readResourceJson('ItemImages.json', loadedVersion)[String(numericId)];
+    if (mappedImage) return imageUrl(mappedImage, loadedVersion);
+    const ranchImage = readResourceJson('RanchItemIcons.json', loadedVersion)[String(numericId)] || ranchItemIcons[String(numericId)];
     if (ranchImage) return ranchImage;
 
     const staticImage = staticItemImageMap.get(numericId);
@@ -1098,3 +1121,14 @@ module.exports = {
     getAllMutantEffects,
     getMutantEffectsByIds
 };
+
+// Resolve the active snapshot at each public read, including long-lived workers.
+for (const [name, action] of Object.entries(module.exports)) {
+    if (!name.startsWith("get") && !name.startsWith("is")) continue;
+    module.exports[name] = (...args) => {
+        const version = getActiveVersion();
+        if (version !== loadedVersion) loadConfigs(version);
+        const result = action(...args);
+        return typeof result === "string" ? imageUrl(result, version) : result;
+    };
+}

@@ -26,7 +26,6 @@ const settingStore = useSettingStore()
 const userStore = useUserStore()
 const route = useRoute()
 
-const isAdminUser = computed(() => userStore.isAdmin)
 /** 管理后台仅超级管理员可见 */
 const isSuperAdminUser = computed(() => userStore.isSuperAdmin)
 type SettingsTabKey = 'account' | 'account-config' | 'notification' | 'friend-apply' | 'my-account' | 'admin-panel'
@@ -44,6 +43,8 @@ const LEGACY_SETTINGS_TABS: Record<string, SettingsTabKey> = {
   // 系统配置页签已移除：定时刷新重登并入我的账号，连接参数等并入管理后台全局设置
   'system': 'my-account',
   'capture': 'my-account',
+  // 资源更新已并入管理后台，兼容旧链接与本地保存的页签。
+  'resources': 'admin-panel',
 }
 
 function getInitialSettingsTab(): SettingsTabKey {
@@ -60,10 +61,19 @@ function getInitialSettingsTab(): SettingsTabKey {
     : 'account'
 }
 
+const initialAdminTab = (String(route.query.tab || '') === 'resources'
+  || (!route.query.tab && localStorage.getItem('settings-active-tab') === 'resources'))
+  ? 'resources'
+  : undefined
 const activeTab = ref<SettingsTabKey>(getInitialSettingsTab())
 // 无权限用户从 localStorage 恢复到受限 tab 时回落到账号管理
 if (activeTab.value === 'admin-panel' && !isSuperAdminUser.value)
   activeTab.value = 'account'
+
+watch(() => route.query.tab, () => {
+  const requested = getInitialSettingsTab()
+  activeTab.value = requested === 'admin-panel' && !isSuperAdminUser.value ? 'account' : requested
+})
 const settingsTabsNav = ref<HTMLElement | null>(null)
 
 async function scrollActiveTabIntoView() {
@@ -86,18 +96,8 @@ const tabs = [
   { key: 'admin-panel', label: '管理后台', icon: 'i-carbon-user-admin' },
 ] as const
 
-/** 管理后台 tab 仅超级管理员可见（接口均为对应角色专属）；其余页签所有登录用户可见 */
-const ADMIN_ONLY_TABS: SettingsTabKey[] = []
-const SUPER_ONLY_TABS: SettingsTabKey[] = ['admin-panel']
-const visibleTabs = computed(() =>
-  tabs.filter((tab) => {
-    if (SUPER_ONLY_TABS.includes(tab.key))
-      return isSuperAdminUser.value
-    if (ADMIN_ONLY_TABS.includes(tab.key))
-      return isAdminUser.value
-    return true
-  }),
-)
+/** 管理后台 tab 仅超级管理员可见；其余页签所有登录用户可见 */
+const visibleTabs = computed(() => tabs.filter(tab => tab.key !== 'admin-panel' || isSuperAdminUser.value))
 
 const modalVisible = ref(false)
 const defaultPlanSettingId = ref('')
@@ -267,18 +267,25 @@ function buildCurrentAccountConfig() {
   }
 }
 
-async function saveCurrentAccountSettings(_module?: string, quiet = false, automationPatch?: Record<string, unknown>) {
+async function saveCurrentAccountSettings(_module?: string, quiet = false, automationPatch?: Record<string, unknown>, settingsPatch?: Record<string, unknown>) {
   const accountId = String(currentAccountId.value || '')
   if (!accountId || !accountConfigReady.value || !isCurrentAccountEditable.value || accountSettingsSaving.value)
     return
   accountSettingsSaving.value = true
   try {
     if (automationPatch) {
-      if (!Object.keys(automationPatch).length)
-        return
-      const { data } = await api.post('/api/automation', automationPatch, { headers: { 'x-account-id': accountId } })
-      if (!data?.ok)
-        throw new Error(data?.error || '保存失败')
+      if (settingsPatch && Object.keys(settingsPatch).length) {
+        const { data } = await api.post('/api/settings/save', settingsPatch, { headers: { 'x-account-id': accountId } })
+        if (!data?.ok)
+          throw new Error(data?.error || '保存失败')
+      }
+      if (Object.keys(automationPatch).length) {
+        const { data } = await api.post('/api/automation', automationPatch, { headers: { 'x-account-id': accountId } })
+        if (!data?.ok)
+          throw new Error(data?.error || '保存失败')
+      }
+      if (settingsPatch)
+        await settingStore.fetchSettings(accountId)
       if (String(currentAccountId.value || '') === accountId)
         window.dispatchEvent(new CustomEvent('automation-updated', { detail: { accountId, automation: automationPatch } }))
       return
@@ -309,7 +316,7 @@ async function saveCurrentAccountSettings(_module?: string, quiet = false, autom
 }
 
 async function saveAutoCodeRefreshSettings() {
-  if (!accountConfigReady.value || autoCodeRefreshSaving.value)
+  if (currentAccount.value?.platform !== 'wx' || !accountConfigReady.value || autoCodeRefreshSaving.value)
     return
   autoCodeRefreshSaving.value = true
   try {
@@ -572,7 +579,23 @@ onMounted(async () => {
         <!-- 我的账号：有效期 / 卡密续费 / 农场账号 / 核销记录（复用 Renewal 页面）+ 定时刷新重登 + 修改密码 -->
         <div v-else-if="activeTab === 'my-account'" class="space-y-4">
           <RenewalPanel />
+          <div class="border border-gray-200 rounded-xl p-4 dark:border-gray-700">
+            <label for="relogin-account" class="mb-2 block text-sm font-medium">选择微信自动重登账号</label>
+            <select
+              id="relogin-account"
+              :value="currentAccount?.platform === 'wx' ? currentAccountId : ''"
+              class="w-full border border-gray-300 rounded-lg bg-transparent px-3 py-2 dark:border-gray-600"
+              @change="selectAccount(accounts.find(account => String(account.id) === ($event.target as HTMLSelectElement).value))"
+            >
+              <option disabled value="">请选择账号</option>
+              <option v-for="account in accounts.filter(account => account.platform === 'wx')" :key="account.id" :value="account.id">
+                {{ account.name || account.id }} · 微信
+              </option>
+            </select>
+            <p class="mt-2 text-xs text-gray-500">选择微信账号可配置微信定时刷新与自动重登。</p>
+          </div>
           <AutoCodeRefreshCard
+            v-if="currentAccount?.platform === 'wx'"
             v-model:config="localAutoCodeRefresh"
             :current-account-name="currentAccountName"
             :current-account-id="currentAccountId"
@@ -586,7 +609,7 @@ onMounted(async () => {
         </div>
 
         <!-- 管理后台：用户 / 卡密 / 流水 / 日志（复用 AdminPanel 页面，仅超级管理员可见该 tab） -->
-        <AdminPanel v-else-if="activeTab === 'admin-panel' && isSuperAdminUser" />
+        <AdminPanel v-else-if="activeTab === 'admin-panel' && isSuperAdminUser" :initial-tab="initialAdminTab" />
       </div>
     </div>
 

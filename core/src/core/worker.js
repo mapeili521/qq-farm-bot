@@ -16,7 +16,7 @@ if (process.send || parentPort) {
     });
 }
 
-const { withAutomationLock } = require('../services/automation-lock');
+const { withAutomationLock, AutomationBusyError, beginManualIntent, endManualIntent, hasManualIntent } = require('../services/automation-lock');
 const { classifyError } = require('../utils/error-classifier');
 
 const { CONFIG } = require('../config/config');
@@ -54,6 +54,7 @@ const {
     runBadOnceOnStartup,
     runGoldenBugPlacement,
     getFriendsList,
+    getLastQqSyncDiagnostics,
     getFriendLandsDetail,
     doFriendOperation,
     getFriendDogInfo,
@@ -121,13 +122,19 @@ const {
     getUserState,
     getGatewayHealth,
     isGatewayHealthyForBusiness,
-    networkEvents
+    networkEvents,
+    configureHostedSession,
+    activateHostedSession,
+    detachHostedSession
 } = require('../utils/network');
 const { nextBusinessBackoffMs } = require('../utils/gateway-health');
 const { runWithRequestPriority } = require('../utils/request-priority');
+const { withResourceVersion } = require('../config/game-resources');
 const { loadProto } = require('../utils/proto');
 const { setLogHook, log, toNum } = require('../utils/utils');
 const { resourcePolicy, createResourceMonitor } = require('../runtime/resource-policy');
+// Start low-overhead GC/event-loop observation before login and automation begin.
+require('../runtime/memory-diagnostics');
 const { createWorkerPluginHost } = require('../plugins/worker-host');
 const { setWorkerPluginHost } = require('../plugins/worker-host-bridge');
 
@@ -231,6 +238,7 @@ setRecordGoldExpHook((gold, exp) => {
 
 let isRunning = false;
 let loginReady = false;
+let loginEpoch = 0;
 let appliedConfigRevision = 0;
 let unifiedSchedulerRunning = false;
 let unifiedTickRunning = false;
@@ -252,8 +260,14 @@ function isTransientNetworkError(err) {
 let farmTaskRunning = false;
 let nextFarmRunAt = 0;
 let ranchAutomationRunning = false;
+let ranchAutomationStarted = false;
+let detachRanchAutomationEvents = null;
 let ranchAutomationEpoch = 0;
 let nextRanchHealthCheckAt = 0;
+let ranchRetryDelayMs = 0;
+let unifiedRetryAt = 0;
+let unifiedRetryDelayMs = 0;
+let unifiedScheduleEpoch = 0;
 let mugeAutomationRunning = false;
 let mugeAutomationEpoch = 0;
 const mugeSubmitted = new Set();
@@ -321,10 +335,9 @@ async function runDailyRoutinesInternal(force = false, options = {}) {
         if (automation.mail_claim !== false) await checkAndClaimEmails(force);
         if (automation.task && !options.skipTask) await checkAndClaimTasks();
         if (automation.fertilizer_gift) await openFertilizerGiftPacksSilently();
-        await performDailyShare(force);
         if (automation.share_claim_daily) {
             try {
-                await claimDailyShareRewardIfAvailable();
+                await claimDailyShareRewardIfAvailable(automation);
             } catch (err) {
                 log('活动', `每日分享领奖失败: ${err.message}`, {
                     module: 'activity',
@@ -333,6 +346,7 @@ async function runDailyRoutinesInternal(force = false, options = {}) {
                 });
             }
         }
+        await performDailyShare(force);
         await performDailyMonthCardGift(force);
         await buyFreeGifts(force);
         await require('../services/mall-gift-auto-buy').autoBuyCouponGifts();
@@ -399,7 +413,14 @@ function startDailyRoutineTimer() {
         if (today === lastDailyRunDate) {
             // 分享资格在服务端日切后可能延迟刷新；服务内部有 10 分钟冷却，
             // 持续检查可避免零点单次未命中后必须重连才能领取。
-            performDailyShare(false).catch(() => null);
+            if (!friendSyncPaused && !hasManualIntent()) {
+                withAutomationLock('daily-share', async () => {
+                    if (!loginReady || friendSyncPaused || hasManualIntent()) return;
+                    const automation = getAutomation() || {};
+                    if (automation.share_claim_daily === true) await claimDailyShareRewardIfAvailable(automation);
+                    if (loginReady && !friendSyncPaused && !hasManualIntent()) await performDailyShare(false);
+                }).catch(() => null);
+            }
             if (!friendSyncPaused && getAutomation()?.mail_claim !== false && shouldRetryEmailCheck()) {
                 withAutomationLock('daily-routine', () => {
                     if (loginReady && !friendSyncPaused && getAutomation()?.mail_claim !== false && shouldRetryEmailCheck()) {
@@ -611,6 +632,17 @@ async function runStarActivityAutoClaimsInternal() {
     // 活动插件的自动化开关（由插件 manifest 动态注册，宿主未知具体 key）
     const pluginAutomationEnabled = pluginWorkerHost.hasEnabledAutomation(automation);
     const milkTeaEnabled = Object.keys(require('../services/activity-milk-tea').AUTO_ACTIONS).some(key => automation[key] === true);
+    const { runSweetPotatoAutomation } = require('../services/sweet-potato');
+    void runSweetPotatoAutomation({
+        getSettings: getAutomation,
+        getConfig: () => require('../models/store').getSweetPotatoAutomation(),
+        getRuntime: () => require('../models/store').getSweetPotatoAutomationRuntime(process.env.FARM_ACCOUNT_ID),
+        setRuntime: value => require('../models/store').setSweetPotatoAutomationRuntime(value, process.env.FARM_ACCOUNT_ID),
+        canRun: () => loginReady && !friendSyncPaused,
+        report: (action, message, failed) => log('活动', `以薯换福 · ${action}：${message}`, {
+            module: 'activity', result: failed ? 'error' : 'success',
+        }),
+    }).catch(error => log('活动', `以薯换福任务失败：${error.message}`, { module: 'activity', result: 'error' }));
     const claimPassport = automation.star_passport_claim === true;
     const claimSolarTerms = automation.star_solar_claim === true;
     const claimRecords = automation.star_record_claim === true;
@@ -1224,6 +1256,16 @@ function randomIntervalMs(minMs, maxMs) {
 // ==================== 统一调度时间重置 ====================
 
 function resetUnifiedSchedule() {
+    unifiedScheduleEpoch += 1;
+    unifiedTickRunning = false;
+    farmTaskRunning = false;
+    helpTaskRunning = false;
+    stealTaskRunning = false;
+    ranchAutomationEpoch += 1;
+    ranchAutomationRunning = false;
+    nextRanchHealthCheckAt = 0;
+    ranchRetryDelayMs = 0;
+    const restartRanch = ranchAutomationStarted;
     const farmDelay = randomIntervalMs(
         CONFIG.farmCheckIntervalMin || CONFIG.farmCheckInterval || 3000,
         CONFIG.farmCheckIntervalMax || CONFIG.farmCheckInterval || 5000
@@ -1241,6 +1283,9 @@ function resetUnifiedSchedule() {
     nextFarmRunAt = now + farmDelay;
     nextHelpRunAt = now + helpDelay;
     nextStealRunAt = now + stealDelay;
+    unifiedRetryAt = 0;
+    unifiedRetryDelayMs = 0;
+    if (restartRanch) startRanchAutomationTimer();
 }
 
 // ==================== 农场 Tick ====================
@@ -1284,6 +1329,7 @@ async function runFarmTick(autoConfig) {
         return;
     }
     farmTaskRunning = true;
+    const epoch = unifiedScheduleEpoch;
 
     const nextDelay = randomIntervalMs(
         CONFIG.farmCheckIntervalMin || CONFIG.farmCheckInterval || 3000,
@@ -1295,8 +1341,10 @@ async function runFarmTick(autoConfig) {
             if (autoConfig.farm) await checkFarm();
         }), { key: 'automation:farm' });
     } catch { } finally {
-        nextFarmRunAt = Date.now() + nextDelay;
-        farmTaskRunning = false;
+        if (epoch === unifiedScheduleEpoch) {
+            nextFarmRunAt = Date.now() + nextDelay;
+            farmTaskRunning = false;
+        }
     }
 }
 
@@ -1305,23 +1353,42 @@ async function runFarmTick(autoConfig) {
 // 牧场策略和场景切换由 service 自身调度；账号锁必须在进入场景前取得。
 function stopRanchAutomationTimer() {
     workerScheduler.clear('ranch_automation');
+    ranchAutomationStarted = false;
+    if (detachRanchAutomationEvents) detachRanchAutomationEvents();
+    detachRanchAutomationEvents = null;
     ranchAutomationEpoch += 1;
     ranchAutomationRunning = false;
     nextRanchHealthCheckAt = 0;
+    ranchRetryDelayMs = 0;
 }
 
 function startRanchAutomationTimer() {
     stopRanchAutomationTimer();
     if (!loginReady) return;
-    workerScheduler.setIntervalTask('ranch_automation', 1000, async () => {
-        if (!loginReady || friendSyncPaused) return;
-        await tickRanchAutomation();
-        syncStatus();
-    }, { preventOverlap: true, scene: null });
+    ranchAutomationStarted = true;
+    const epoch = ranchAutomationEpoch;
+    detachRanchAutomationEvents = require('../services/ranch-automation-events').attachRanchAutomationEvents({
+        events: networkEvents,
+        service: require('../services/ranch').getRanchService(),
+        onWake: () => {
+            if (epoch === ranchAutomationEpoch && loginReady && unifiedSchedulerRunning) scheduleUnifiedNextTick();
+        },
+    });
+    scheduleUnifiedNextTick();
 }
 
-async function tickRanchAutomation() {
-    if (!loginReady || friendSyncPaused || ranchAutomationRunning || Date.now() < nextRanchHealthCheckAt) return;
+function getRanchAutomationDeadline() {
+    if (!ranchAutomationStarted || ranchAutomationRunning) return Infinity;
+    if (require('../services/ranch-session').ranchSession.snapshot().blockedScenes?.includes('ranch')) return Infinity;
+    const schedule = require('../services/ranch').getRanchService().getAutomationSchedule();
+    const deadlines = Object.values(schedule || {})
+        .filter(group => group.enabled && !group.running && Number.isFinite(Number(group.nextAt)))
+        .map(group => Number(group.nextAt));
+    return deadlines.length ? Math.max(nextRanchHealthCheckAt, Math.min(...deadlines)) : Infinity;
+}
+
+async function tickRanchAutomation({ locked = false } = {}) {
+    if (!loginReady || friendSyncPaused || ranchAutomationRunning || Date.now() < getRanchAutomationDeadline()) return;
     const deferMs = getBusinessDeferMs('ranch');
     if (deferMs > 0) {
         nextRanchHealthCheckAt = Date.now() + deferMs;
@@ -1329,26 +1396,38 @@ async function tickRanchAutomation() {
     }
     const epoch = ranchAutomationEpoch;
     ranchAutomationRunning = true;
+    const run = async () => {
+        // Permit/lock waits can cross stop, configuration save or reconnect.
+        if (epoch !== ranchAutomationEpoch || !loginReady || friendSyncPaused || !ranchAutomationStarted) return;
+        const schedule = require('../services/ranch').getRanchService().getAutomationSchedule();
+        if (!Object.values(schedule || {}).some(group => group.enabled && !group.running && Number(group.nextAt) <= Date.now())) return;
+        await require('../services/ranch').getRanchService().tickAutomation();
+    };
     try {
-        const permit = await acquireTaskPermit();
-        try {
-            if (epoch !== ranchAutomationEpoch || !loginReady || friendSyncPaused) return;
-            await withAutomationLock('ranch.tick', async () => {
-                // 等待 permit / 账号锁期间可能暂停、断线或重启，旧心跳不能再进入场景。
+        if (locked) await run();
+        else {
+            const permit = await acquireTaskPermit();
+            try {
                 if (epoch !== ranchAutomationEpoch || !loginReady || friendSyncPaused) return;
-                await require('../services/ranch').getRanchService().tickAutomation();
-            }, { lockTimeoutMs: 30000, taskTimeoutMs: 120000 });
-        } finally {
-            releaseTaskPermit(permit);
+                await withAutomationLock('ranch.tick', run, { lockTimeoutMs: 30000, taskTimeoutMs: 120000 });
+            } finally { releaseTaskPermit(permit); }
+        }
+        if (epoch === ranchAutomationEpoch) {
+            ranchRetryDelayMs = 0;
+            // A blocked/deferred service can keep an overdue deadline; never spin at 100ms.
+            nextRanchHealthCheckAt = Date.now() + 1000;
         }
     } catch (err) {
+        if (epoch !== ranchAutomationEpoch) return;
+        ranchRetryDelayMs = Math.min(30000, Math.max(1000, ranchRetryDelayMs * 2));
+        nextRanchHealthCheckAt = Date.now() + ranchRetryDelayMs;
         if (!isTransientNetworkError(err)) {
             log('牧场', `自动任务失败: ${err.message}`, {
                 module: 'ranch', event: '自动任务', result: 'error',
+                accountId: String(process.env.FARM_ACCOUNT_ID || ''), retryInMs: ranchRetryDelayMs,
             });
         }
     } finally {
-        // stop/start 已建立新一代心跳时，旧任务结束不能清除新任务的防重入标记。
         if (epoch === ranchAutomationEpoch) ranchAutomationRunning = false;
     }
 }
@@ -1424,6 +1503,7 @@ async function runHelpTick(autoConfig) {
         return;
     }
     helpTaskRunning = true;
+    const epoch = unifiedScheduleEpoch;
 
     const nextDelay = randomIntervalMs(
         CONFIG.helpCheckIntervalMin || 30000,
@@ -1445,8 +1525,10 @@ async function runHelpTick(autoConfig) {
             });
         }
     } finally {
-        nextHelpRunAt = Date.now() + lowFrequencyDelay;
-        helpTaskRunning = false;
+        if (epoch === unifiedScheduleEpoch) {
+            nextHelpRunAt = Date.now() + lowFrequencyDelay;
+            helpTaskRunning = false;
+        }
     }
 }
 
@@ -1467,6 +1549,7 @@ async function runStealTick(autoConfig) {
         return;
     }
     stealTaskRunning = true;
+    const epoch = unifiedScheduleEpoch;
 
     let nextDelay = 15 * 60 * 1000;
 
@@ -1484,51 +1567,86 @@ async function runStealTick(autoConfig) {
             });
         }
     } finally {
-        nextStealRunAt = Date.now() + Math.max(1000, Number(nextDelay) || 15 * 60 * 1000);
-        stealTaskRunning = false;
+        if (epoch === unifiedScheduleEpoch) {
+            nextStealRunAt = Date.now() + Math.max(1000, Number(nextDelay) || 15 * 60 * 1000);
+            stealTaskRunning = false;
+        }
     }
 }
 
 // ==================== 统一调度器 ====================
 
 async function runUnifiedTick() {
-    if (!unifiedSchedulerRunning || !loginReady || friendSyncPaused || unifiedTickRunning) return;
+    if (!unifiedSchedulerRunning || !loginReady || friendSyncPaused || unifiedTickRunning || Date.now() < unifiedRetryAt) return;
+    const scheduleEpoch = unifiedScheduleEpoch;
     unifiedTickRunning = true;
     try {
         const now = Date.now();
-        const shouldFarm = now >= nextFarmRunAt;
-        const shouldHelp = now >= nextHelpRunAt;
-        const shouldSteal = now >= nextStealRunAt;
+        const enabled = getAutomation() || {};
+        const shouldFarm = !!enabled.farm && now >= nextFarmRunAt;
+        const shouldHelp = !!(enabled.friend_help || enabled.friend_golden_bug) && now >= nextHelpRunAt;
+        const shouldSteal = !!enabled.friend_steal && now >= nextStealRunAt;
 
-        if (!shouldFarm && !shouldHelp && !shouldSteal) return;
+        const shouldRanch = now >= getRanchAutomationDeadline();
+        if (!shouldFarm && !shouldHelp && !shouldSteal && !shouldRanch) return;
 
         // 网关不健康时跳过本轮，并把下次 tick 推后（退避），避免越卡越发、越发越卡
-        if (shouldSkipBusinessForGateway()) {
+        if ((shouldFarm || shouldHelp || shouldSteal) && shouldSkipBusinessForGateway()) {
             const retryAt = Date.now() + Math.max(30000, businessBackoffMs);
             if (shouldFarm) nextFarmRunAt = retryAt;
             if (shouldHelp) nextHelpRunAt = retryAt;
             if (shouldSteal) nextStealRunAt = retryAt;
-            return;
+            if (!shouldRanch) return;
         }
 
         const permit = await acquireTaskPermit();
         try {
             await withAutomationLock('scheduler.tick', async () => {
-                const autoConfig = getAutomation();
-                if (shouldFarm) await runFarmTick(autoConfig);
-                if (shouldHelp) await runHelpTick(autoConfig);
-                if (shouldSteal) await runStealTick(autoConfig);
+                // 状态可能在等账号锁期间改变（例如批量好友任务开始让路）。
+                const lockStartedAt = Date.now();
+                const current = () => scheduleEpoch === unifiedScheduleEpoch && unifiedSchedulerRunning && loginReady && !friendSyncPaused
+                    && !hasManualIntent() && Date.now() - lockStartedAt < 120000;
+                if (!current()) return;
+                // Recompute inside the account lock: farm may have become due while waiting.
+                let autoConfig = getAutomation() || {};
+                if (autoConfig.farm && Date.now() >= nextFarmRunAt) await runFarmTick(autoConfig);
+                if (!current()) return;
+                autoConfig = getAutomation() || {};
+                if ((autoConfig.friend_help || autoConfig.friend_golden_bug) && Date.now() >= nextHelpRunAt) await runHelpTick(autoConfig);
+                if (!current()) return;
+                autoConfig = getAutomation() || {};
+                if (autoConfig.friend_steal && Date.now() >= nextStealRunAt) await runStealTick(autoConfig);
+                if (!current()) return;
+                // Long friend batches may have crossed the farm deadline. Refresh it once
+                // before changing scene, then give ranch a turn even with a short interval.
+                autoConfig = getAutomation() || {};
+                if (autoConfig.farm && Date.now() > lockStartedAt && Date.now() >= nextFarmRunAt) await runFarmTick(autoConfig);
+                if (!current()) return;
+                await tickRanchAutomation({ locked: true });
             }, { lockTimeoutMs: 30000, taskTimeoutMs: 120000 });
+            if (scheduleEpoch === unifiedScheduleEpoch) {
+                unifiedRetryAt = 0;
+                unifiedRetryDelayMs = 0;
+            }
         } finally {
             releaseTaskPermit(permit);
         }
+    } catch (err) {
+        // 等锁或执行失败后保留原业务期限，仅延后重试；未结束的任务继续持有账号锁。
+        // 重连或配置保存已重排时，旧等待不能改写新一轮的退避状态。
+        if (scheduleEpoch === unifiedScheduleEpoch) {
+            unifiedRetryDelayMs = Math.min(30000, Math.max(1000, unifiedRetryDelayMs * 2));
+            unifiedRetryAt = Date.now() + unifiedRetryDelayMs;
+        }
+        throw err;
     } finally {
-        unifiedTickRunning = false;
+        if (scheduleEpoch === unifiedScheduleEpoch) unifiedTickRunning = false;
     }
 }
 
 function scheduleUnifiedNextTick() {
     if (!unifiedSchedulerRunning) return;
+    const epoch = unifiedScheduleEpoch;
     workerScheduler.clear('unified_next_tick');
 
     if (!loginReady) {
@@ -1536,7 +1654,8 @@ function scheduleUnifiedNextTick() {
         offlinePollDelayMs = Math.min(resourcePolicy.offlinePollMaxMs,
             Math.max(waitMs * 2, resourcePolicy.offlinePollMinMs));
         workerScheduler.setTimeoutTask('unified_next_tick', waitMs, async () => {
-            try { await runUnifiedTick(); } finally { scheduleUnifiedNextTick(); }
+            if (epoch !== unifiedScheduleEpoch) return;
+            try { await runUnifiedTick(); } finally { if (epoch === unifiedScheduleEpoch) scheduleUnifiedNextTick(); }
         }, { scene: null });
         return;
     }
@@ -1544,15 +1663,21 @@ function scheduleUnifiedNextTick() {
     offlinePollDelayMs = resourcePolicy.offlinePollMinMs;
 
     const now = Date.now();
-    const nearest = Math.min(
-        Number(nextFarmRunAt) || now + 3000,
-        Number(nextHelpRunAt) || now + 30000,
-        Number(nextStealRunAt) || now + 25000
-    );
-    const waitMs = Math.max(100, nearest - now);
+    const enabled = getAutomation() || {};
+    const deadlines = [];
+    if (enabled.farm) deadlines.push(Number(nextFarmRunAt) || now + 3000);
+    if (enabled.friend_help || enabled.friend_golden_bug) deadlines.push(Number(nextHelpRunAt) || now + 30000);
+    if (enabled.friend_steal) deadlines.push(Number(nextStealRunAt) || now + 25000);
+    const ranchDeadline = getRanchAutomationDeadline();
+    if (Number.isFinite(ranchDeadline)) deadlines.push(ranchDeadline);
+    // 关闭的任务和暂停中的旧期限不再把下一轮固定压到 100ms。
+    // 保存开关会主动重排；暂停按秒检查，恢复后仍沿用原业务间隔。
+    const nearest = friendSyncPaused ? now + 1000 : deadlines.length ? Math.min(...deadlines) : now + 30000;
+    const waitMs = Math.max(100, Math.max(nearest, unifiedRetryAt) - now);
 
     workerScheduler.setTimeoutTask('unified_next_tick', waitMs, async () => {
-        try { await runUnifiedTick(); } finally { scheduleUnifiedNextTick(); }
+        if (epoch !== unifiedScheduleEpoch) return;
+        try { await runUnifiedTick(); } finally { if (epoch === unifiedScheduleEpoch) scheduleUnifiedNextTick(); }
     }, { scene: null });
 }
 
@@ -1565,6 +1690,7 @@ function startUnifiedScheduler() {
 
 function stopUnifiedScheduler() {
     unifiedSchedulerRunning = false;
+    unifiedScheduleEpoch += 1;
     unifiedTickRunning = false;
     stopRanchAutomationTimer();
     stopMugeAutomationTimer();
@@ -1733,8 +1859,8 @@ onMasterMessage(async (msg) => {
     try {
         if (msg.type === 'start') {
             await startBot(msg.config);
-        } else if (msg.type === 'stop') {
-            await stopBot();
+        } else if (msg.type === 'stop' || msg.type === 'detach') {
+            await stopBot(msg.type === 'detach');
         } else if (msg.type === 'api_call') {
             handleApiCall(msg);
         } else if (msg.type === 'config_sync') {
@@ -1770,14 +1896,18 @@ onMasterMessage(async (msg) => {
 
 // ==================== 启动/停止 Bot ====================
 
+let hostedSessionAttached = false;
+
 async function startBot(config) {
     if (isRunning) return;
     isRunning = true;
 
     const { code, platform, loginType } = config;
+    hostedSessionAttached = !!(config && config.sessionId);
     CONFIG.platform = platform || 'qq';
 
     await loadProto();
+    configureHostedSession(config);
     log('系统', '正在连接服务器...');
 
     applyRuntimeConfig(getConfigSnapshot(), false);
@@ -1823,30 +1953,39 @@ async function startBot(config) {
 
     // 断线监听
     if (onDisconnectHandler) networkEvents.off('disconnect', onDisconnectHandler);
-    let gatewayOfflineTimer = null;
-    onDisconnectHandler = () => {
-        if (!loginReady) return;
+    onDisconnectHandler = (info) => {
+        const wasReady = loginReady;
         loginReady = false;
-        log('系统', '连接断开，暂停自动化任务，等待重连...');
-        // 网关模式下 worker 不会自己退出，光靠「暂停任务」界面会一直显示运行中。
-        // 给 60 秒宽限：这期间网关自己重连成功就当无事发生，超过就上报让主进程停号并按阶梯重登。
-        if (process.env.FARM_NETWORK_MODE === 'gateway') {
-            if (gatewayOfflineTimer) clearTimeout(gatewayOfflineTimer);
-            gatewayOfflineTimer = setTimeout(() => {
-                sendToMaster({ type: 'ws_reconnect_failed', reason: 'gateway_disconnect_60s' });
-            }, 60000);
-            if (typeof gatewayOfflineTimer.unref === 'function') gatewayOfflineTimer.unref();
+        loginEpoch += 1;
+        unifiedScheduleEpoch += 1;
+        unifiedTickRunning = false;
+        stopRanchAutomationTimer();
+        const terminal = info?.terminal === true;
+        // Send lifecycle state before cleanup or periodic business status collection.
+        sendToMaster({ type: 'connection_state', connected: false,
+            state: terminal ? 'offline' : 'reconnecting', reason: info?.reason || '', terminal });
+        if (terminal) {
+            log('系统', '游戏会话已结束，停止账号 Worker');
+            stopBot().catch(() => exitWorker(0));
+        } else if (wasReady) {
+            log('系统', '连接断开，暂停自动化任务，等待重连...');
         }
     };
     networkEvents.on('disconnect', onDisconnectHandler);
 
+    if (process.env.FARM_SESSION_SOCKET) {
+        process.once('disconnect', () => stopBot(true).catch(() => exitWorker(0)));
+    }
+
+    // Per-start state: reconnects reuse it; a newly started HAR worker hydrates once.
+    let harFriendsHydrated = false;
     // 登录成功回调
     const onReady = async () => {
+        if (!isRunning) return;
         loginReady = true;
-        if (gatewayOfflineTimer) {
-            clearTimeout(gatewayOfflineTimer);
-            gatewayOfflineTimer = null;
-        }
+        const readyEpoch = ++loginEpoch;
+        const isCurrentLogin = () => isRunning && loginReady && readyEpoch === loginEpoch;
+        sendToMaster({ type: 'connection_state', connected: true, state: 'online' });
         if (!accountRunStartedAt) accountRunStartedAt = Date.now();
 
         // 出售收益监听
@@ -1890,25 +2029,39 @@ async function startBot(config) {
         };
         networkEvents.on('dogSkillGiftPending', onDogSkillGiftPending);
 
-        // 单次背包请求同步点券和金豆豆，避免登录阶段重复并发查询。
-        try {
-            const bag = await getBag();
-            const items = getBagItems(bag);
-            let couponCount = 0;
-            let goldBeanCount = 0;
-            for (const item of items || []) {
-                const itemId = toNum(item && item.id);
-                if (itemId === 1002) couponCount = toNum(item.count);
-                else if (itemId === 1005) goldBeanCount = toNum(item.count);
+        // 附着宿主会话也需安装当前 worker 的事件监听，但不重复一次性登录请求。
+        if (hostedSessionAttached) {
+            startFarmCheckLoop({ externalScheduler: true });
+            startFriendCheckLoop({ externalScheduler: true });
+            if (unifiedSchedulerRunning) {
+                resetUnifiedSchedule();
+                scheduleUnifiedNextTick();
+            } else {
+                startUnifiedScheduler();
             }
-            const state = getUserState();
-            state.coupon = Math.max(0, couponCount);
-            state.goldBean = Math.max(0, goldBeanCount);
+            initTaskSystem();
+            startDailyRoutineTimer();
+            startStarActivityClaimTimer();
+            startMugeAutomationTimer();
+            startRanchAutomationTimer();
+            startMysteryShopAutoBuyTimer();
+            startPetAutoFeedTimer();
+            try { await activateHostedSession(); } catch { /* ignore */ }
+            syncStatus();
+            return;
+        }
+
+        // getBag 统一维护已确认的资产余额；缺少的资产不能在这里当作 0。
+        try {
+            await getBag();
+            if (!isCurrentLogin()) return;
         } catch { }
 
+        if (!isCurrentLogin()) return;
         // 支付服务会更新网关序列状态，等启动背包请求完成后再查询。
         try {
             const diamond = await require('../services/pay').getDiamondBalance();
+            if (!isCurrentLogin()) return;
             getUserState().diamond = Math.max(0, Number(diamond) || 0);
             if (Number.isFinite(Number(diamond))) {
                 try {
@@ -1917,6 +2070,7 @@ async function startBot(config) {
             }
         } catch { }
 
+        if (!isCurrentLogin()) return;
         // 初始化统计数据
         const userState = getUserState();
         const accountId = process.env.FARM_ACCOUNT_ID || '';
@@ -1927,6 +2081,21 @@ async function startBot(config) {
             Number(userState.coupon || 0)
         );
         resetSessionGains();
+
+        // HAR GIDs were persisted before this worker started. Hydrate through
+        // the normal batched reader once; reconnects must not repeat the import read.
+        if (loginType === 'har' && !harFriendsHydrated) {
+            harFriendsHydrated = true;
+            try {
+                await getFriendsList(true);
+            } catch {
+                if (!isCurrentLogin()) return;
+                log('好友', 'HAR 好友导入后刷新资料失败', {
+                    module: 'friend', event: 'HAR好友导入后刷新', result: 'error',
+                });
+            }
+            if (!isCurrentLogin()) return;
+        }
 
         // NapCat only supplies Code/UIN. Bootstrap farm-side GIDs after the
         // authenticated game connection is ready, without requiring openid.
@@ -1952,12 +2121,14 @@ async function startBot(config) {
 
         // 处理邀请码
         await processInviteCodes();
+        if (!isCurrentLogin()) return;
 
         // 打开肥料礼包
         if (getAutomation().fertilizer_gift) {
             await openFertilizerGiftPacksSilently().catch(() => 0);
         }
 
+        if (!isCurrentLogin()) return;
         // 放虫放草已并入 runStartupSequence()，这里不再单独起定时器（避免重复执行）
 
         // 启动各检查循环
@@ -1994,7 +2165,8 @@ async function startBot(config) {
     workerScheduler.setIntervalTask('status_sync', resourcePolicy.statusSyncIntervalMs, syncStatus, { preventOverlap: true });
 }
 
-async function stopBot() {
+async function stopBot(detach = false) {
+    if (typeof friendOptionsSync !== 'undefined' && friendOptionsSync) friendOptionsSync.close();
     if (!isRunning) return exitWorker(0);
     saveStats();
     // 牧场全期统计同步落盘（防抖延迟可能未触发），与农场统计一并保存
@@ -2003,6 +2175,7 @@ async function stopBot() {
     } catch { }
     isRunning = false;
     loginReady = false;
+    loginEpoch += 1;
     accountRunStartedAt = 0;
     friendSyncPaused = false;
     // 停止时清掉批量加好友的恢复定时器，避免残留暂停态/定时器
@@ -2056,11 +2229,16 @@ async function stopBot() {
     cleanupTaskSystem();
     workerScheduler.clearAll();
     resourceMonitor.dispose();
-    stopNetwork('账号停止');
+    if (detach) {
+        // 后端被替换：只解绑会话所有权，真实游戏连接留在 session-host，不断线。
+        try { detachHostedSession(); } catch { /* ignore */ }
+    } else {
+        stopNetwork('账号停止');
+        const ws = getWs();
+        if (ws) ws.close();
+    }
 
-    const ws = getWs();
-    if (ws) ws.close();
-
+    hostedSessionAttached = false;
     exitWorker(0);
 }
 
@@ -2099,6 +2277,8 @@ const MANUAL_WRITE_METHODS = new Set([
     'claimSeasonPassportRewards', 'claimSolarTermsReward',
     'claimQingmeiSeeds', 'brewAndSellQingmeiWine',
     'claimIllustratedRewards', 'operateMilkTea', 'operatePetDiary', 'operateMugeActivity',
+    'operateSweetPotato',
+    'redeemGiftCode', 'purchaseRareShop', 'operateCloseFriend', 'operateFarmInteractionItem',
     'ranchConnect', 'ranchDisconnect', 'ranchAction'
 ]);
 
@@ -2108,8 +2288,6 @@ const MANUAL_WRITE_METHODS = new Set([
 // ===== 批量加好友（applyFriendInvites）=====
 // 逐条 Enter 拿令牌再 ApplyFriend，期间需要独占发包：先把正在跑的自动化等收尾。
 
-// 等待其他自动化让出的上限
-const AUTOMATION_BUSY_TIMEOUT_MS = 60000;
 // 前端按 10 条一批提交，批与批之间会恢复一次；留一段宽限期，
 // 避免下一批刚进来又要等一轮农场 tick（宽限期内来新批次会自动续上）。
 const BATCH_INVITE_RESUME_GRACE_MS = 10000;
@@ -2125,7 +2303,7 @@ function holdFriendSyncPause() {
     friendSyncPaused = true;
 }
 
-function scheduleFriendSyncResume(reason = '批量加好友') {
+function scheduleFriendSyncResume(reason = '批量加好友', graceMs = BATCH_INVITE_RESUME_GRACE_MS) {
     if (friendSyncResumeTimer) clearTimeout(friendSyncResumeTimer);
     friendSyncResumeTimer = setTimeout(() => {
         friendSyncResumeTimer = null;
@@ -2133,7 +2311,7 @@ function scheduleFriendSyncResume(reason = '批量加好友') {
         log('系统', `${reason}结束，已恢复自动化进程`, {
             module: 'system', event: '批量加好友恢复'
         });
-    }, BATCH_INVITE_RESUME_GRACE_MS);
+    }, graceMs);
     if (friendSyncResumeTimer.unref) friendSyncResumeTimer.unref();
 }
 
@@ -2167,10 +2345,19 @@ function soonestOneShotTaskMs(horizonMs) {
  * 等到真正空闲再动手：没有任务占着账号锁，也不在 settleMs 内撞上一次到点的一次性任务。
  * 用于自动补读等级这类「不着急、绝不能抢任务」的操作。
  */
-async function waitForAutomationQuiet({ settleMs = 15000, maxWaitMs = 120000 } = {}) {
+function assertAutoReadWindow(options = {}) {
+    const { isAutoReadWindow } = require('../services/friend-pool-read-window');
+    if (!isAutoReadWindow() || (Number(options.windowEndAt) > 0 && Date.now() >= Number(options.windowEndAt))) {
+        throw new AutomationBusyError('已离开自动读取时段，本轮跳过读取等级');
+    }
+}
+
+async function waitForAutomationQuiet({ settleMs = 15000, maxWaitMs = 120000, autoReadOptions } = {}) {
     const startedAt = Date.now();
     const { isAutomationBusy } = require('../services/automation-lock');
     while (Date.now() - startedAt < maxWaitMs) {
+        if (autoReadOptions) assertAutoReadWindow(autoReadOptions);
+        if (!loginReady) throw new AutomationBusyError('账号已离线，本轮跳过读取等级');
         if (isAutomationBusy()) {
             await sleepQuiet(1000);
             continue;
@@ -2182,6 +2369,7 @@ async function waitForAutomationQuiet({ settleMs = 15000, maxWaitMs = 120000 } =
         }
         // 再安静观察一小段，确认不是刚好在任务间隙里
         await sleepQuiet(Math.min(settleMs, 5000));
+        if (!loginReady) throw new AutomationBusyError('账号已离线，本轮跳过读取等级');
         if (!isAutomationBusy() && soonestOneShotTaskMs(2000) === 0) {
             return { quiet: true, waitedMs: Date.now() - startedAt };
         }
@@ -2189,37 +2377,144 @@ async function waitForAutomationQuiet({ settleMs = 15000, maxWaitMs = 120000 } =
     return { quiet: false, waitedMs: Date.now() - startedAt };
 }
 
-/** 等待其他自动化任务释放账号锁（automation-lock 是 worker 内统一的忙判据） */
-async function waitForAutomationIdle(timeoutMs = AUTOMATION_BUSY_TIMEOUT_MS) {
-    const startedAt = Date.now();
-    const { isAutomationBusy } = require('../services/automation-lock');
-    while (isAutomationBusy() && Date.now() - startedAt < timeoutMs) {
-        await new Promise((resolve) => setTimeout(resolve, 500));
-    }
-    return {
-        idle: !isAutomationBusy(),
-        waitedMs: Date.now() - startedAt,
-    };
-}
-
 async function handleApiCall(msg) {
     if (!msg || !MANUAL_WRITE_METHODS.has(String(msg.method || ''))) {
         return handleApiCallInternal(msg);
     }
     const method = String(msg.method);
+    const readOnlyRecords = method === 'operateSweetPotato' && msg.args?.[0] === 'records';
+    // 活动查询、领取、兑换和出售均登记手动意图；在当前安全边界让自动化让路。
+    const manualPriority = method === 'operateSweetPotato'
+        || ['redeemGiftCode', 'purchaseRareShop', 'operateCloseFriend', 'operateFarmInteractionItem'].includes(method)
+        || (method === 'doFarmOp' && msg.args?.[1] !== undefined);
+    const lockTimeoutMs = manualPriority ? 30000 : 5000;
+    let manualRegistered = false;
+    let paused = false;
+    if (manualPriority) {
+        beginManualIntent();
+        manualRegistered = true;
+        holdFriendSyncPause();
+        paused = true;
+    }
     try {
-        return await withAutomationLock(`manual.${method}`, () => handleApiCallInternal(msg), { lockTimeoutMs: 30000, taskTimeoutMs: 120000 });
+        // Records only reads GetGroup / purchase log. Queue its manual farm lease
+        // directly: it still drains behind the active scene transaction and uses
+        // foreground, serialized RPCs, without waiting for an entire automation
+        // batch's account mutex. Never acquire that mutex from inside this lease.
+        if (readOnlyRecords) return await handleApiCallInternal(msg);
+        // Take the account mutex before the scene lease; keep an in-flight RPC
+        // alive until it drains rather than interrupting a submitted mutation.
+        return await withAutomationLock(`manual.${method}`, () => handleApiCallInternal(msg), {
+            lockTimeoutMs,
+            taskTimeoutMs: 120000,
+            ...(manualPriority ? { priority: 'manual' } : {}),
+        });
     } catch (err) {
         if (err && err.errorType === 'automation_busy') {
-            sendToMaster({ type: 'api_response', id: msg.id, result: null, error: err.message, errorType: classifyError(err, { phase: 'manual' }).errorType });
+            if (manualPriority && /等待自动任务锁超时/.test(err.message))
+                err.message = '手动操作等待账号空闲超时（最多 30 秒），本次未提交操作，请稍后重试';
+            err.outcomeUnknown = false;
+            sendToMaster({ type: 'api_response', id: msg.id, result: null, error: err.message, errorType: classifyError(err, { phase: 'manual' }).errorType, errorDetails: serializeWorkerError(err) });
+            return;
+        }
+        if (manualPriority) {
+            // A task timeout may leave the submitted mutation draining under its lock.
+            if (typeof err.outcomeUnknown !== 'boolean') err.outcomeUnknown = true;
+            sendToMaster({ type: 'api_response', id: msg.id, result: null,
+                error: err.message, errorDetails: serializeWorkerError(err) });
             return;
         }
         throw err;
+    } finally {
+        if (manualRegistered) endManualIntent();
+        // 手动查询结束后尽早恢复自动化（不给 10s 批量邀请宽限期）。
+        if (paused) scheduleFriendSyncResume('手动查询', 100);
     }
+}
+
+let friendOptionsSync = null;
+
+function getFriendOptionsSync() {
+    if (!friendOptionsSync) {
+        const session = require('../services/ranch-session').ranchSession;
+        friendOptionsSync = require('../services/friend-options').createFriendOptionsSync({
+            getScope: () => loginReady ? {
+                accountId: process.env.FARM_ACCOUNT_ID,
+                gid: String(getUserState().gid || ''),
+                epoch: session.getEpoch(), platform: CONFIG.platform,
+            } : null,
+            getCachedFriends: () => require('../services/ranch').getRanchService().getCachedFriendOptions(),
+            refresh: checkpoint => session.detached(() => session.inFarm(
+                () => withResourceVersion(() => runWithRequestPriority('foreground', async () => {
+                    checkpoint();
+                    const reply = await require('../services/friend-api').getAllFriends(true, {
+                        strict: true, skipVisitorSeed: true, checkpoint,
+                    });
+                    return reply.game_friends || [];
+                })), { manual: true, key: 'friend-options-sync' }
+            )),
+        });
+    }
+    return friendOptionsSync;
 }
 
 async function handleApiCallInternal(msg) {
     const { id, method } = msg;
+    // Selector reads and refresh submission must respond before waiting for a scene or game RPC.
+    if (method === 'getFriendOptions') {
+        try {
+            sendToMaster({ type: 'api_response', id,
+                result: getFriendOptionsSync().read(msg.args?.[0] === true) });
+        } catch (err) {
+            sendToMaster({ type: 'api_response', id, result: null,
+                error: err.message, errorDetails: serializeWorkerError(err) });
+        }
+        return;
+    }
+    if (method === 'getMemoryDiagnostics') {
+        const result = require('../runtime/worker-local-diagnostics').collectWorkerDiagnostics({
+            memory: () => require('../runtime/memory-diagnostics').readThreadMemory(),
+            network: () => require('../utils/network').getMemoryDiagnostics(),
+            work: () => require('../runtime/work-diagnostics').getWorkDiagnostics(),
+            scene: () => require('../services/ranch-session').ranchSession.diagnostics(),
+            schedulers: getSchedulerRegistrySnapshot,
+            runtime: () => {
+                const automation = getAutomation() || {};
+                return {
+                    loginReady, isRunning, configRevision: appliedConfigRevision,
+                    platform: CONFIG.platform === 'wx' ? 'wx' : 'qq',
+                    pausedForFriendSync: friendSyncPaused, batchInviteRunning,
+                    pendingPermits: pendingPermits.size, submittedMugeTasks: mugeSubmitted.size,
+                    running: { unified: unifiedTickRunning, farm: farmTaskRunning, help: helpTaskRunning,
+                        steal: stealTaskRunning, ranch: ranchAutomationRunning, muge: mugeAutomationRunning,
+                        activity: starActivityClaimRunning, harvestSell: harvestSellRunning },
+                    scheduling: { nextFarmRunAt, nextHelpRunAt, nextStealRunAt, nextRanchHealthCheckAt,
+                        unifiedRetryAt, unifiedRetryDelayMs, ranchRetryDelayMs, unifiedScheduleEpoch, ranchAutomationEpoch },
+                    enabled: Object.fromEntries(['farm', 'friend_help', 'friend_golden_bug', 'friend_steal',
+                        'task', 'mail_claim'].map(key => [key, automation[key] === true])),
+                    resourcePolicy: { globalTaskConcurrency: resourcePolicy.globalTaskConcurrency,
+                        statusSyncIntervalMs: resourcePolicy.statusSyncIntervalMs },
+                };
+            },
+            caches: () => ({
+                friendList: require('../services/friend-land-analyzer').getFriendCacheDiagnostics(),
+                friendApi: require('../services/friend-api').getFriendApiDiagnostics(),
+                friendOptions: friendOptionsSync?.diagnostics() || { cachedFriends: 0, syncing: false, initialized: false },
+                resources: require('../config/game-resources').getResourceCacheDiagnostics(),
+            }),
+        });
+        sendToMaster({ type: 'api_response', id, result });
+        return;
+    }
+    // 离线提醒确认只读取本地实时连接状态，不能排在场景切换/业务锁后。
+    if (method === 'getRuntimeStatus') {
+        const ws = getWs();
+        sendToMaster({
+            type: 'api_response', id,
+            result: { connection: { connected: !!(loginReady && ws && ws.readyState === 1) } }
+        });
+        return;
+    }
     const session = require('../services/ranch-session').ranchSession;
     const enter = method.startsWith('ranch') ? session.inRanch : session.inFarm;
 
@@ -2227,6 +2522,7 @@ async function handleApiCallInternal(msg) {
     // 必须放在租约外——若持有农场租约再等，正在跑的自动化反而拿不到租约，
     // 只会互相卡到超时。
     const isBatchInvite = method === 'applyFriendInvites' || method === 'fetchSharerLevels';
+    let batchPaused = false;
     if (isBatchInvite) {
         if (batchInviteRunning) {
             sendToMaster({
@@ -2236,40 +2532,58 @@ async function handleApiCallInternal(msg) {
             return;
         }
         batchInviteRunning = true;
-        holdFriendSyncPause();
-        log('系统', '批量好友操作开始，已暂停其他自动化进程', {
-            module: 'system', event: '批量好友暂停', method
-        });
-        const { idle, waitedMs } = await waitForAutomationIdle();
-        log('邀请', idle
-            ? `其他自动化已全部让出（等待 ${waitedMs}ms），开始批量好友操作`
-            : `等待自动化收尾超时（${waitedMs}ms），仍开始批量好友操作`, {
-            module: 'friend', event: '批量好友独占', result: idle ? 'idle' : 'timeout'
-        });
-        // 只有「自动补读」触发的读取才等安静窗口；界面上手动点读取要立刻响应
-        const batchArgs = Array.isArray(msg.args) ? msg.args : [];
-        const autoReadCall = method === 'fetchSharerLevels'
-            && batchArgs[1] && typeof batchArgs[1] === 'object' && batchArgs[1].autoRead === true;
-        if (autoReadCall) {
-            const quiet = await waitForAutomationQuiet({ settleMs: 15000, maxWaitMs: 120000 });
-            log('邀请', quiet.quiet
-                ? `已进入空闲窗口（额外等待 ${quiet.waitedMs}ms），开始读取等级`
-                : `安静窗口等待超时（${quiet.waitedMs}ms），仍开始读取等级`, {
-                module: 'friend', event: '读等级空闲窗口', result: quiet.quiet ? 'quiet' : 'timeout'
-            });
-        }
     }
 
     try {
+        if (isBatchInvite) {
+            if (!loginReady) throw new AutomationBusyError('账号已离线，本轮跳过好友任务');
+            const batchArgs = Array.isArray(msg.args) ? msg.args : [];
+            const autoReadCall = method === 'fetchSharerLevels'
+                && batchArgs[1] && typeof batchArgs[1] === 'object' && batchArgs[1].autoRead === true;
+            // 观察空闲窗口时保持调度运行，否则我们暂停的到期 tick 会阻塞自己的空闲判断。
+            if (autoReadCall) {
+                const quiet = await waitForAutomationQuiet({ settleMs: 15000, maxWaitMs: 120000, autoReadOptions: batchArgs[1] });
+                log('邀请', quiet.quiet
+                    ? `已进入空闲窗口（等待 ${quiet.waitedMs}ms），开始读取等级`
+                    : `安静窗口等待超时（${quiet.waitedMs}ms），本轮跳过读取等级`, {
+                    module: 'friend', event: '读等级空闲窗口', result: quiet.quiet ? 'quiet' : 'timeout'
+                });
+                if (!quiet.quiet) throw new AutomationBusyError('账号繁忙，未找到空闲窗口，本轮跳过读取等级');
+            }
+            if (autoReadCall) assertAutoReadWindow(batchArgs[1]);
+            holdFriendSyncPause();
+            batchPaused = true;
+            log('系统', '批量好友操作开始，已暂停其他自动化进程', {
+                module: 'system', event: '批量好友暂停', method
+            });
+            // 统一顺序：先账号锁，再场景租约；等待窗口本身不占用任何锁。
+            return await withAutomationLock(`manual.${method}`, () => {
+                if (!loginReady) throw new AutomationBusyError('账号已离线，本轮跳过好友任务');
+                if (autoReadCall) {
+                    assertAutoReadWindow(batchArgs[1]);
+                    if (soonestOneShotTaskMs(2000) > 0) throw new AutomationBusyError('自动任务即将执行，本轮跳过读取等级');
+                }
+                return session.detached(() => enter(
+                    () => {
+                        if (!loginReady) throw new AutomationBusyError('账号已离线，本轮跳过好友任务');
+                        if (autoReadCall) {
+                            assertAutoReadWindow(batchArgs[1]);
+                            if (soonestOneShotTaskMs(2000) > 0) throw new AutomationBusyError('自动任务即将执行，本轮跳过读取等级');
+                        }
+                        return withResourceVersion(() => runWithRequestPriority('foreground', () => handleApiCallInScene(msg)));
+                    }, { manual: true }
+                ));
+            }, { lockTimeoutMs: 5000, taskTimeoutMs: 120000 });
+        }
         return await session.detached(() => enter(
-            () => runWithRequestPriority('foreground', () => handleApiCallInScene(msg)), { manual: true }
+            () => withResourceVersion(() => runWithRequestPriority('foreground', () => handleApiCallInScene(msg))), { manual: true }
         ));
     } catch (err) {
         sendToMaster({ type: 'api_response', id, result: null, error: err.message, errorDetails: serializeWorkerError(err) });
     } finally {
         if (isBatchInvite) {
             batchInviteRunning = false;
-            scheduleFriendSyncResume();
+            if (batchPaused) scheduleFriendSyncResume();
         }
     }
 }
@@ -2293,6 +2607,13 @@ async function handleApiCallInScene(msg) {
     }
 
     try {
+        if (['redeemGiftCode', 'getRareShop', 'purchaseRareShop', 'getCloseFriends', 'operateCloseFriend',
+            'getFarmInteractionItems', 'operateFarmInteractionItem'].includes(method) && !loginReady) {
+            const offline = new Error('账号已离线，本次未提交操作');
+            offline.code = 'ACCOUNT_OFFLINE';
+            offline.outcomeUnknown = false;
+            throw offline;
+        }
         switch (method) {
             case 'getLands':
                 result = await getLandsDetail();
@@ -2306,9 +2627,16 @@ async function handleApiCallInScene(msg) {
             case 'getFarmScene':
                 result = await require('../services/farm-scene').getFarmScene();
                 break;
-            case 'getFriends':
-                result = await getFriendsList(args[0] === true);
+            case 'getFriends': {
+                try {
+                    const friends = await getFriendsList(args[0] === true);
+                    result = { friends, qqSyncDiagnostics: getLastQqSyncDiagnostics() };
+                } catch {
+                    result = { failed: true, error: '好友列表刷新失败，已保留上次数据',
+                        qqSyncDiagnostics: getLastQqSyncDiagnostics() };
+                }
                 break;
+            }
             case 'getDiamondBalance':
                 result = await require('../services/pay').getDiamondBalance();
                 {
@@ -2357,6 +2685,18 @@ async function handleApiCallInScene(msg) {
                 // 不走 share.txt 轮询；号池状态与每日上限在 services/invite 里维护
                 result = await require('../services/invite').applyInviteList(args[0], args[1] || {});
                 break;
+            case 'getCloseFriends':
+                result = await require('../services/close-friend').getCloseFriends(args[0] || {});
+                break;
+            case 'operateCloseFriend':
+                result = await require('../services/close-friend').operateCloseFriend(args[0], args[1] || {});
+                break;
+            case 'getFarmInteractionItems':
+                result = await require('../services/farm-interaction-items').getFarmInteractionItems(args[0] || {});
+                break;
+            case 'operateFarmInteractionItem':
+                result = await require('../services/farm-interaction-items').operateFarmInteractionItem(args[0], args[1] || {});
+                break;
             case 'getSeeds':
                 result = await getAvailableSeeds();
                 break;
@@ -2403,6 +2743,13 @@ async function handleApiCallInScene(msg) {
             case 'useItem': {
                 const { useItem } = require('../services/warehouse');
                 const itemId = Number(args[0]) || 0;
+                const { requiresTargetedFarmItemUse } = require('../services/farm-interaction-items');
+                const { getItemById } = require('../config/gameConfig');
+                if (requiresTargetedFarmItemUse(getItemById(itemId))) {
+                    throw Object.assign(new Error('此农场道具需要明确选择目标，请在农场道具面板中操作'), {
+                        code: 'FARM_ITEM_VALIDATION', outcomeUnknown: false,
+                    });
+                }
                 const count = Math.max(1, Number(args[1]) || 1);
                 const uid = Number(args[2]) || 0;
                 result = await useItem(itemId, count, uid);
@@ -2426,7 +2773,7 @@ async function handleApiCallInScene(msg) {
                 break;
             }
             case 'doFarmOp':
-                result = await runFarmOperation(args[0]);
+                result = await runFarmOperation(args[0], args[1]);
                 break;
             case 'buyFertilizer': {
                 const fertType = args[0] || 'organic';
@@ -2444,6 +2791,15 @@ async function handleApiCallInScene(msg) {
                 result = getPlantRankings(args[0]);
                 break;
             }
+            case 'redeemGiftCode':
+                result = await require('../services/giftcode').redeemGiftCode(args[0]);
+                break;
+            case 'getRareShop':
+                result = await require('../services/rare-shop').getRareShop();
+                break;
+            case 'purchaseRareShop':
+                result = await require('../services/rare-shop').purchaseRareShop(args[0] || {});
+                break;
             case 'getShopInfo': {
                 const { getShopInfo } = require('../services/farm');
                 result = await getShopInfo(args[0]);
@@ -2461,7 +2817,7 @@ async function handleApiCallInScene(msg) {
             }
             case 'buyMallGoods': {
                 const { purchaseMallGoods } = require('../services/mall');
-                result = await purchaseMallGoods(args[0], args[1]);
+                result = await purchaseMallGoods(args[0], args[1], args[2]);
                 break;
             }
             case 'getMysteryShop': {
@@ -2596,6 +2952,11 @@ async function handleApiCallInScene(msg) {
                 result = await getMugeActivity();
                 break;
             }
+            case 'getSweetPotatoActivity': {
+                const { getSweetPotatoActivity } = require('../services/sweet-potato');
+                result = await getSweetPotatoActivity();
+                break;
+            }
             case 'operateMilkTea':
             case 'milkTeaRecords':
             case 'operateWishSign':
@@ -2607,6 +2968,11 @@ async function handleApiCallInScene(msg) {
             case 'operateMugeActivity': {
                 const { operateMugeActivity } = require('../services/muge-activity');
                 result = await operateMugeActivity(...args);
+                break;
+            }
+            case 'operateSweetPotato': {
+                const { operateSweetPotato } = require('../services/sweet-potato');
+                result = await operateSweetPotato(...args);
                 break;
             }
             case 'getPetDiaryActivity': {
@@ -2975,10 +3341,18 @@ function syncStatus() {
     }
     stats.automation = getAutomation();
     stats.levelProgress = levelProgress;
+    stats.levelForecast = require('../services/level-forecast').getLevelForecast(userState, levelProgress, stats, stats.automation);
     stats.configRevision = appliedConfigRevision;
 
-    const stableStats = { ...stats };
+    const stableStats = { ...stats, status: { ...stats.status } };
+    // 时长、观察时间和倒计时由完整心跳刷新，不为逐秒变化重复发送整份业务状态。
+    delete stableStats.uptime;
+    delete stableStats.status.diamondCachedAt;
     delete stableStats.nextChecks;
+    // A rolling estimate must not defeat business-state deduplication on every status tick.
+    stableStats.levelForecast = { ...stats.levelForecast };
+    delete stableStats.levelForecast.generatedAt;
+    if (stableStats.levelForecast.source !== 'planted') delete stableStats.levelForecast.estimatedAt;
     const hash = JSON.stringify(stableStats);
     const now2 = Date.now();
 

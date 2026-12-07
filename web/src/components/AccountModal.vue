@@ -1,12 +1,15 @@
 <script setup lang="ts">
+import type { HarAccountPayload } from '@/stores/account'
 import { useEventListener, useIntervalFn } from '@vueuse/core'
 import { computed, reactive, ref, useId, watch } from 'vue'
 import api from '@/api'
 import { DEFAULT_YYB_PARAMS, getCodeFromYYB } from '@/api/yyb'
+import HarLoginPanel from '@/components/HarLoginPanel.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseTextarea from '@/components/ui/BaseTextarea.vue'
 import { useModalFocus } from '@/composables/useModalFocus'
+import { useLoginFeatureFlagsStore } from '@/stores/login-feature-flags'
 import { useWxLoginStore } from '@/stores/wx-login'
 import { parseManualLoginInput } from '@/utils/gateway-url'
 
@@ -30,6 +33,8 @@ interface CaptureFlowState {
   codeCaptured: boolean
   accountGid: string
   friendCount: number
+  completed?: boolean
+  result?: { saved?: boolean, startStatus?: string, startError?: string, importedFriendCount?: number }
   captureStatus: string
   proxy: {
     running: boolean
@@ -38,15 +43,74 @@ interface CaptureFlowState {
   }
   publicInfo: {
     host: string
-    addresses: { address: string, kind: string }[]
+    showAllAddresses?: boolean
+    addresses: { address: string, kind: string, port?: number }[]
     mitmPort: number
     remainingSec: number
     certificateUrl: string
   }
 }
 
-const activeTab = ref<'wx' | 'qq' | 'capture' | 'manual' | 'yyb'>('manual')
+const loginFeatureFlags = useLoginFeatureFlagsStore()
+const activeTab = ref<'wx' | 'qq' | 'capture' | 'manual' | 'yyb' | 'har'>('manual')
+watch(() => loginFeatureFlags.harLogin, (enabled) => {
+  if (!enabled && activeTab.value === 'har')
+    activeTab.value = 'manual'
+}, { flush: 'sync' })
+watch(() => props.editData?.id, () => {
+  if (activeTab.value === 'har' || activeTab.value === 'qq')
+    activeTab.value = 'manual'
+  void cancelQqTask()
+}, { flush: 'sync' })
+
+const harChecking = ref(false)
+let harGeneration = 0
+watch(() => [props.show, props.editData?.id, activeTab.value], () => {
+  ++harGeneration
+  harChecking.value = false
+}, { flush: 'sync' })
+async function submitHar(payload: HarAccountPayload) {
+  if (loading.value || harChecking.value || !props.show || activeTab.value !== 'har')
+    return
+  harChecking.value = true
+  const accountId = props.editData?.id
+  const generation = harGeneration
+  const isCurrent = () => generation === harGeneration && props.show && activeTab.value === 'har' && accountId === props.editData?.id
+  errorMessage.value = ''
+  try {
+    const enabled = await loginFeatureFlags.load()
+    if (!isCurrent())
+      return
+    if (!enabled) {
+      errorMessage.value = 'HAR 登录入口已关闭，请重新选择登录方式'
+      return
+    }
+    const { data } = await api.post('/api/accounts', payload)
+    if (!isCurrent())
+      return
+    if (data?.ok) {
+      emit('saved')
+      close()
+    }
+    else {
+      errorMessage.value = `保存失败: ${data?.error || '未知错误'}`
+    }
+  }
+  catch (error: any) {
+    if (isCurrent())
+      errorMessage.value = `保存失败: ${error.response?.data?.error || error.message}`
+  }
+  finally {
+    if (isCurrent())
+      harChecking.value = false
+  }
+}
 const loading = ref(false)
+let accountSaveGeneration = 0
+watch(() => [props.show, props.editData?.id], () => {
+  ++accountSaveGeneration
+  loading.value = false
+}, { flush: 'sync' })
 const wxChecking = ref(false)
 const errorMessage = ref('')
 const wxAccountName = ref('')
@@ -57,7 +121,9 @@ const qqQrImage = ref('')
 const qqStatus = ref('点击获取二维码')
 const qqError = ref('')
 const qqLoading = ref(false)
+const qqChecking = ref(false)
 const qqQrCreatedAt = ref(0)
+let qqGeneration = 0
 const captureEnabled = ref(false)
 const captureLoading = ref(false)
 const captureChecking = ref(false)
@@ -119,6 +185,12 @@ const captureDeviceSteps = computed(() => captureHelpDevice.value === 'ios'
 const captureCurrentStep = computed(() => {
   if (!captureFlow.value)
     return '开始新的抓取任务'
+  if (captureFlow.value.completed) {
+    const status = captureFlow.value.result?.startStatus
+    if (status === 'started') return '账号已保存，自动启动请求已完成'
+    if (status === 'failed') return '账号已保存，自动启动失败'
+    return '账号已保存，正在自动启动'
+  }
   if (!captureFlow.value.codeCaptured)
     return `设置 Wi-Fi 代理并打开${captureFlow.value.platform === 'qq' ? ' QQ' : '微信'}农场`
   return '已获取 Code，正在立即完成账号操作'
@@ -127,6 +199,11 @@ const captureCurrentStep = computed(() => {
 const captureNextStep = computed(() => {
   if (!captureFlow.value)
     return '开始后按本次显示的代理信息设置手机 Wi-Fi'
+  if (captureFlow.value.completed) {
+    if (captureFlow.value.result?.startStatus === 'started') return '可关闭窗口，请在账号列表查看连接状态，并关闭手机 Wi-Fi 代理'
+    if (captureFlow.value.result?.startStatus === 'failed') return '请查看错误提示，账号 Code 已保存，可在账号列表手动启动'
+    return captureFlow.value.result?.startStatus === 'waiting_proxy' ? '正在同步好友并释放代理，通常最多约 15 秒' : '正在发送启动请求，请稍候'
+  }
   if (!captureFlow.value.codeCaptured)
     return '重新打开小程序，并保持农场页面打开'
   if (captureFlow.value.platform === 'qq')
@@ -184,12 +261,19 @@ const { pause: stopCaptureCheck, resume: startCaptureCheck } = useIntervalFn(asy
   if (activeTab.value !== 'capture' || !captureFlow.value || captureCompleting.value || captureChecking.value)
     return
   captureChecking.value = true
+  const flowId = captureFlow.value.id
   try {
-    const { data } = await api.get(`/api/capture/sessions/${captureFlow.value.id}`, { timeout: 20000 })
-    if (!data?.ok || !data.data)
+    const { data } = await api.get(`/api/capture/sessions/${flowId}`, { timeout: 20000 })
+    if (captureFlow.value?.id !== flowId || !data?.ok || !data.data)
       return
     captureFlow.value = data.data
-    captureError.value = data.data.proxy?.error || ''
+    captureError.value = data.data.result?.startError || data.data.proxy?.error || ''
+    if (data.data.completed) {
+      if (['started', 'failed'].includes(data.data.result?.startStatus)) {
+        stopCaptureCheck()
+      }
+      return
+    }
     if (data.data.codeCaptured)
       await completeCaptureAccount()
   }
@@ -201,15 +285,29 @@ const { pause: stopCaptureCheck, resume: startCaptureCheck } = useIntervalFn(asy
   }
 }, 1500, { immediate: false })
 
-const { pause: stopQqCheck, resume: startQqCheck } = useIntervalFn(async () => {
-  if (activeTab.value !== 'qq' || !qqTaskId.value || qqLoading.value)
+function isCurrentQqFlow(generation: number, accountId: unknown) {
+  return generation === qqGeneration && props.show && activeTab.value === 'qq'
+    && props.editData?.id === accountId
+}
+
+const { pause: stopQqCheck, resume: startQqCheck } = useIntervalFn(pollQqLogin, 1500, { immediate: false })
+
+async function pollQqLogin() {
+  if (!props.show || activeTab.value !== 'qq' || !qqTaskId.value || qqLoading.value || qqChecking.value)
     return
   if (qqQrCreatedAt.value && Date.now() - qqQrCreatedAt.value >= QQ_QR_AUTO_REFRESH_MS) {
     await startQqLogin()
     return
   }
+  const generation = qqGeneration
+  const accountId = props.editData?.id
+  const taskId = qqTaskId.value
+  const isCurrent = () => isCurrentQqFlow(generation, accountId) && qqTaskId.value === taskId
+  qqChecking.value = true
   try {
-    const { data } = await api.post(`/api/napcat-login/tasks/${qqTaskId.value}/status`, undefined, { timeout: 20000, skipErrorToast: true } as any)
+    const { data } = await api.post(`/api/napcat-login/tasks/${taskId}/status`, undefined, { timeout: 20000, skipErrorToast: true } as any)
+    if (!isCurrent())
+      return
     if (!data?.ok)
       throw new Error(data?.error || '查询扫码状态失败')
     qqStatus.value = data.data.status === 'scanned' ? '已扫码，请在 QQ 中确认' : '请使用 QQ 扫码登录'
@@ -217,19 +315,28 @@ const { pause: stopQqCheck, resume: startQqCheck } = useIntervalFn(async () => {
       stopQqCheck()
       qqLoading.value = true
       qqStatus.value = '正在获取农场 Code 并清理 QQ 会话…'
-      const result = await api.post(`/api/napcat-login/tasks/${qqTaskId.value}/code`, undefined, { timeout: 120000, skipErrorToast: true } as any)
+      const result = await api.post(`/api/napcat-login/tasks/${taskId}/code`, undefined, { timeout: 120000, skipErrorToast: true } as any)
+      if (!isCurrent())
+        return
       if (!result.data?.ok || !result.data.data?.code)
         throw new Error(result.data?.error || '获取农场 Code 失败')
       qqTaskId.value = ''
-      await addAccount({ id: props.editData?.id, name: props.editData?.name || qqAccountName.value.trim() || result.data.data.nickname || `QQ账号${result.data.data.uin || Date.now()}`, code: result.data.data.code, platform: 'qq', loginType: 'qq_napcat', qq: result.data.data.uin || '', uin: result.data.data.uin || '', startAfterSave: true })
+      await addAccount({ id: accountId, name: props.editData?.name || qqAccountName.value.trim() || result.data.data.nickname || `QQ账号${result.data.data.uin || Date.now()}`, code: result.data.data.code, platform: 'qq', loginType: 'qq_napcat', qq: result.data.data.uin || '', uin: result.data.data.uin || '', startAfterSave: true }, () => isCurrentQqFlow(generation, accountId))
     }
   }
   catch (e: any) {
-    stopQqCheck()
-    qqError.value = e.response?.data?.error || e.message || 'QQ 扫码登录失败'
+    if (isCurrent()) {
+      stopQqCheck()
+      qqError.value = e.response?.data?.error || e.message || 'QQ 扫码登录失败'
+    }
   }
-  finally { qqLoading.value = false }
-}, 1500, { immediate: false })
+  finally {
+    if (generation === qqGeneration) {
+      qqChecking.value = false
+      qqLoading.value = false
+    }
+  }
+}
 
 const qqCapabilityLoading = ref(false)
 /** 启动器是否选过「QQ 扫码版」——决定页签显不显示 */
@@ -264,28 +371,49 @@ async function retryQqCapability() {
   qqError.value = '仍未能连接到 NapCat：请用 start.bat 选 2 启动扫码版，再回来点「重新检测」'
 }
 
+async function releaseQqTask(id: string) {
+  if (!id)
+    return
+  try {
+    await api.post(`/api/napcat-login/tasks/${id}/cancel`, undefined, { timeout: 30000, skipErrorToast: true } as any)
+  }
+  catch {}
+}
+
 async function cancelQqTask() {
+  ++qqGeneration
   stopQqCheck()
   const id = qqTaskId.value
   qqTaskId.value = ''
   qqQrImage.value = ''
   qqQrCreatedAt.value = 0
-  if (id) {
-    try {
-      await api.post(`/api/napcat-login/tasks/${id}/cancel`, undefined, { timeout: 30000, skipErrorToast: true } as any)
-    }
-    catch {}
-  }
+  qqLoading.value = false
+  qqChecking.value = false
+  await releaseQqTask(id)
 }
 
 async function startQqLogin(forceRefresh = Boolean(qqQrImage.value)) {
-  if (qqLoading.value)
+  if (qqLoading.value || !props.show || activeTab.value !== 'qq' || !qqReady.value)
     return
+  const previousId = qqTaskId.value
+  const generation = ++qqGeneration
+  const accountId = props.editData?.id
+  stopQqCheck()
+  qqTaskId.value = ''
+  qqQrImage.value = ''
+  qqQrCreatedAt.value = 0
   qqLoading.value = true
+  qqChecking.value = false
   qqError.value = ''
-  await cancelQqTask()
   try {
+    await releaseQqTask(previousId)
+    if (!isCurrentQqFlow(generation, accountId))
+      return
     const { data } = await api.post('/api/napcat-login/tasks', { refresh: forceRefresh }, { timeout: 30000, skipErrorToast: true } as any)
+    if (!isCurrentQqFlow(generation, accountId)) {
+      await releaseQqTask(data?.data?.taskId || '')
+      return
+    }
     if (!data?.ok || !data.data?.taskId)
       throw new Error(data?.error || '获取 QQ 二维码失败')
     qqTaskId.value = data.data.taskId
@@ -294,8 +422,14 @@ async function startQqLogin(forceRefresh = Boolean(qqQrImage.value)) {
     qqStatus.value = '请使用 QQ 扫码并确认登录'
     startQqCheck()
   }
-  catch (e: any) { qqError.value = e.response?.data?.error || e.message || '获取 QQ 二维码失败' }
-  finally { qqLoading.value = false }
+  catch (e: any) {
+    if (isCurrentQqFlow(generation, accountId))
+      qqError.value = e.response?.data?.error || e.message || '获取 QQ 二维码失败'
+  }
+  finally {
+    if (generation === qqGeneration)
+      qqLoading.value = false
+  }
 }
 
 async function loadYybCapability() {
@@ -326,7 +460,7 @@ async function loadCaptureConfig() {
 
 async function cancelCaptureSession() {
   stopCaptureCheck()
-  const flowId = captureFlow.value?.id
+  const flowId = captureFlow.value?.completed ? '' : captureFlow.value?.id
   captureFlow.value = null
   if (flowId) {
     try {
@@ -359,21 +493,22 @@ async function startCaptureSession() {
 }
 
 async function completeCaptureAccount() {
-  if (!captureFlow.value || captureCompleting.value)
+  if (!captureFlow.value || captureFlow.value.completed || captureCompleting.value)
     return
   captureCompleting.value = true
   captureError.value = ''
+  const flowId = captureFlow.value.id
   try {
-    const { data } = await api.post(`/api/capture/sessions/${captureFlow.value.id}/complete`, {
+    const { data } = await api.post(`/api/capture/sessions/${flowId}/complete`, {
       name: captureAccountName.value.trim(),
     }, { timeout: 35000 })
     if (!data?.ok)
       throw new Error(data?.error || (props.editData ? '更新账号失败' : '添加账号失败'))
     localStorage.setItem(CAPTURE_SUCCESS_STORAGE_KEY, '1')
-    stopCaptureCheck()
-    captureFlow.value = null
-    emit('saved')
-    close()
+    if (captureFlow.value?.id !== flowId || !props.show || activeTab.value !== 'capture')
+      return
+    captureFlow.value = { ...captureFlow.value, completed: true, result: data.data }
+    startCaptureCheck()
   }
   catch (e: any) {
     if (e.response?.data?.code === 'DUPLICATE_CAPTURE_ACCOUNT') {
@@ -446,11 +581,15 @@ async function loadWxQRCode() {
     startWxCheck()
 }
 
-async function addAccount(data: any) {
+async function addAccount(data: any, isCurrent = () => true) {
+  const generation = ++accountSaveGeneration
+  const canUpdate = () => generation === accountSaveGeneration && isCurrent()
   loading.value = true
   errorMessage.value = ''
   try {
     const res = await api.post('/api/accounts', data)
+    if (!canUpdate())
+      return
     if (res.data.ok) {
       emit('saved')
       close()
@@ -460,10 +599,12 @@ async function addAccount(data: any) {
     }
   }
   catch (e: any) {
-    errorMessage.value = `保存失败: ${e.response?.data?.error || e.message}`
+    if (canUpdate())
+      errorMessage.value = `保存失败: ${e.response?.data?.error || e.message}`
   }
   finally {
-    loading.value = false
+    if (generation === accountSaveGeneration)
+      loading.value = false
   }
 }
 
@@ -568,6 +709,8 @@ const wxQrImageSrc = computed(() => {
 })
 
 function close() {
+  if (captureFlow.value?.completed)
+    emit('saved')
   stopWxCheck()
   void cancelQqTask()
   stopCaptureCheck()
@@ -586,6 +729,7 @@ watch(() => props.show, (newVal) => {
     captureAccountName.value = props.editData?.name || ''
     capturePlatform.value = props.editData?.platform === 'wx' ? 'wx' : 'qq'
     captureHelpMode.value = localStorage.getItem(CAPTURE_SUCCESS_STORAGE_KEY) === '1' ? 'daily' : 'first'
+    void loginFeatureFlags.load()
     void loadCaptureConfig()
     void loadQqCapability()
     void loadYybCapability()
@@ -616,6 +760,10 @@ watch(() => props.show, (newVal) => {
 })
 
 watch(activeTab, (tab) => {
+  if (tab === 'har' && !loginFeatureFlags.harLogin) {
+    activeTab.value = 'manual'
+    return
+  }
   if (tab === 'capture' && !captureEnabled.value) {
     activeTab.value = 'manual'
     return
@@ -666,7 +814,7 @@ useModalFocus(() => props.show, modalSurface, close)
             {{ errorMessage }}
           </div>
 
-          <div class="mb-4 flex border-b" :style="{ borderColor: 'color-mix(in srgb, var(--theme-text) 10%, transparent)' }">
+          <div class="mb-4 flex flex-wrap border-b" :style="{ borderColor: 'color-mix(in srgb, var(--theme-text) 10%, transparent)' }">
             <button
               v-if="qqEnabled"
               class="flex-1 py-2 text-center text-sm font-medium transition-colors"
@@ -722,7 +870,26 @@ useModalFocus(() => props.show, modalSurface, close)
             >
               抓包登录
             </button>
+            <button
+              v-if="loginFeatureFlags.harLogin"
+              class="flex-1 whitespace-nowrap px-2 py-2 text-center text-sm font-medium transition-colors"
+              :class="activeTab === 'har' ? 'border-b-2' : 'opacity-60'"
+              :style="{ color: activeTab === 'har' ? 'var(--theme-primary)' : 'var(--theme-text)', borderColor: 'var(--theme-primary)' }"
+              @click="activeTab = 'har'"
+            >
+              HAR 登录
+            </button>
           </div>
+
+          <HarLoginPanel
+            v-if="activeTab === 'har' && loginFeatureFlags.harLogin"
+            :key="String(editData?.id || 'new')"
+            :account-id="editData?.id"
+            :account-name="editData?.name"
+            :enabled="loginFeatureFlags.harLogin"
+            :saving="loading || harChecking"
+            @save="submitHar"
+          />
 
           <div v-if="activeTab === 'qq'" class="space-y-4">
             <div
@@ -958,7 +1125,7 @@ useModalFocus(() => props.show, modalSurface, close)
                 </div>
               </div>
 
-              <div v-if="captureFlow.publicInfo.addresses?.length > 1" class="border border-gray-200 rounded-lg p-3 text-sm dark:border-gray-700">
+              <div v-if="captureFlow.publicInfo.showAllAddresses !== false && captureFlow.publicInfo.addresses?.length > 1" class="border border-gray-200 rounded-lg p-3 text-sm dark:border-gray-700">
                 <div class="mb-2 text-xs opacity-60" :style="{ color: 'var(--theme-text)' }">
                   全部可用地址（按当前网络环境选择，代理端口相同）
                 </div>
@@ -969,7 +1136,7 @@ useModalFocus(() => props.show, modalSurface, close)
                     class="flex items-center justify-between gap-2"
                   >
                     <span class="min-w-0 break-all text-xs font-mono" :style="{ color: 'var(--theme-text)' }">
-                      {{ item.address }}:{{ captureFlow.publicInfo.mitmPort }}
+                      {{ item.address }}:{{ item.port || captureFlow.publicInfo.mitmPort }}
                     </span>
                     <span
                       class="flex-none rounded px-1.5 py-0.5 text-[10px] font-medium"
@@ -1010,11 +1177,11 @@ useModalFocus(() => props.show, modalSurface, close)
                   <span class="i-carbon-certificate" />
                   打开证书
                 </BaseButton>
-                <BaseButton variant="outline" size="sm" @click="cancelCaptureSession">
-                  取消抓取
+                <BaseButton variant="outline" size="sm" @click="captureFlow.completed ? close() : cancelCaptureSession()">
+                  {{ captureFlow.completed ? '关闭结果' : '取消抓取' }}
                 </BaseButton>
                 <BaseButton
-                  v-if="captureFlow.codeCaptured"
+                  v-if="captureFlow.codeCaptured && !captureFlow.completed"
                   variant="primary"
                   size="sm"
                   :loading="captureCompleting"

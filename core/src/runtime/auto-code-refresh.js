@@ -22,9 +22,12 @@ function createAutoCodeRefreshService(deps) {
     addAccountLog,
   } = deps;
 
-  const scheduler = createScheduler('auto_code_refresh');
+  const scheduler = (deps.createScheduler || createScheduler)('auto_code_refresh');
   const recoveryState = new Map();
+  const stopped = new Set();
+  const generations = new Map();
   const reloginStreak = new Map();
+  const inFlight = new Map();
   const MAX_DAILY_RECOVERIES = 8;
   const MAX_CONSECUTIVE_FAILURES = 3;
 
@@ -40,7 +43,7 @@ function createAutoCodeRefreshService(deps) {
   }
 
   function isRecoveryReason(reason) {
-    return ['ws_400', 'kickout:', 'ws_reconnect_failed:', 'refresh_failed']
+    return ['ws_400', 'kickout:', 'ws_reconnect_failed:', 'refresh_failed', 'session_closed:', 'offline']
       .some(prefix => String(reason || '').includes(prefix));
   }
 
@@ -80,19 +83,29 @@ function createAutoCodeRefreshService(deps) {
     throw new Error(local.Message || '进程内获取 Code 失败');
   }
 
-  async function refreshAccountCode(accountId, reason = 'timer') {
+  function refreshAccountCode(accountId, reason = 'timer') {
+    const key = String(accountId);
+    if (inFlight.has(key)) return inFlight.get(key);
+    const task = executeRefresh(accountId, reason).finally(() => {
+      if (inFlight.get(key) === task) inFlight.delete(key);
+    });
+    inFlight.set(key, task);
+    return task;
+  }
+
+  async function executeRefresh(accountId, reason) {
+    const key = String(accountId);
+    if (stopped.has(key)) return false;
+    const generation = generations.get(key) || 0;
+    const cancelled = () => stopped.has(key) || (generations.get(key) || 0) !== generation;
     const account = findAccount(accountId);
     if (!account) return false;
 
-    // 只有微信扫码号才有可再生凭证（wxid + 登录缓冲）。
-    // QQ 号没有任何本地凭据可以换新 Code，硬刷只会刷出一串「缺少 wxid」错误，
-    // 所以这里直接跳过，给一条明确提示，让用户去重新扫码。
-    if (String(account.platform || '') !== 'wx') {
+    if (account.platform !== 'wx') {
       addAccountLog('auto_code_refresh_skipped', 'QQ 账号没有可再生凭证，需要重新扫码登录',
         account.id, account.name, { reason });
       log('警告', `QQ 账号无法自动刷新 Code，请重新扫码: ${account.name}`, {
-        accountId: String(account.id),
-        accountName: account.name,
+        accountId: String(account.id), accountName: account.name,
       });
       return false;
     }
@@ -108,11 +121,16 @@ function createAutoCodeRefreshService(deps) {
 
     try {
       const code = await requestFarmCode(account);
-      const nextAccount = { ...account, code };
+      const latestAccount = findAccount(accountId);
+      if (cancelled() || !latestAccount) return false;
+      const nextAccount = { ...latestAccount, code };
       addOrUpdateAccount(nextAccount);
 
       const controls = typeof resolveWorkerControls === 'function' ? (resolveWorkerControls() || {}) : {};
-      if (typeof controls.restartWorker === 'function') controls.restartWorker(nextAccount);
+      if (typeof controls.restartWorker === 'function') {
+        await controls.restartWorker(nextAccount, { canStart: () => !cancelled() });
+      }
+      if (cancelled()) return false;
 
       addAccountLog('auto_code_refresh', `自动刷新 Code 成功，已重启账号: ${  account.name}`,
         account.id, account.name, { reason });
@@ -124,6 +142,7 @@ function createAutoCodeRefreshService(deps) {
       reloginStreak.delete(String(accountId));
       return true;
     } catch (err) {
+      if (cancelled()) return false;
       if (recovery) recovery.failures += 1;
       addAccountLog('auto_code_refresh_failed', `自动刷新 Code 失败: ${  err.message}`,
         account.id, account.name, { reason });
@@ -136,14 +155,13 @@ function createAutoCodeRefreshService(deps) {
   }
 
   function scheduleAccount(accountId) {
+    stopped.delete(String(accountId));
     const cfg = normalizeConfig(accountId);
     const taskName = getTaskName(accountId);
     scheduler.clear(taskName);
     scheduler.clear(getKeepaliveTaskName(accountId));
 
     const account = findAccount(accountId);
-    // Code refresh and credential keepalive only apply to WeChat scan-login accounts.
-    // All accounts are passed through rescheduleAll(), so QQ accounts must exit quietly.
     if (!account || account.platform !== 'wx') return;
 
     if (!String(account.wxid || '').trim()) {
@@ -193,21 +211,32 @@ function createAutoCodeRefreshService(deps) {
     const data = getAccounts();
     const accounts = Array.isArray(data && data.accounts) ? data.accounts : [];
     for (const account of accounts) {
-      scheduleAccount(account.id);
+      if (!stopped.has(String(account.id))) scheduleAccount(account.id);
     }
   }
 
+  function cancelRelogin(accountId) {
+    const key = String(accountId);
+    generations.set(key, (generations.get(key) || 0) + 1);
+    reloginStreak.delete(key);
+    scheduler.clear(`relogin_${key}`);
+  }
+
   function stopAccount(accountId) {
+    const key = String(accountId);
+    stopped.add(key);
+    cancelRelogin(accountId);
     scheduler.clear(getTaskName(accountId));
     scheduler.clear(getKeepaliveTaskName(accountId));
     scheduler.clear(`relogin_${String(accountId || '')}`);
   }
 
   function scheduleRelogin(accountId, reason = 'offline') {
+    if (stopped.has(String(accountId))) return false;
     const cfg = normalizeConfig(accountId);
     if (!cfg.enabled) return false;
     const account = findAccount(accountId);
-    if (!account || !account.loginBuffer) return false;
+    if (!account || account.platform !== 'wx' || !account.loginBuffer) return false;
     const recovery = getRecoveryState(accountId);
     if (recovery.attempts >= MAX_DAILY_RECOVERIES
       || recovery.failures >= MAX_CONSECUTIVE_FAILURES) {
@@ -221,9 +250,7 @@ function createAutoCodeRefreshService(deps) {
     const attempt = (reloginStreak.get(key) || 0) + 1;
     reloginStreak.set(key, attempt);
     const delayMs = reloginDelayMs(attempt, cfg.intervalMinutes);
-    scheduler.setTimeoutTask(taskName, delayMs, () => {
-      refreshAccountCode(accountId, reason);
-    });
+    scheduler.setTimeoutTask(taskName, delayMs, () => refreshAccountCode(accountId, reason));
     const human = delayMs >= 60000 ? `${Math.round(delayMs / 60000)} 分钟` : `${Math.round(delayMs / 1000)} 秒`;
     log('系统', `账号 ${account.name} 将在 ${human}后自动刷新凭证并重登（第 ${attempt} 次）`, {
       accountId: String(accountId), accountName: account.name, reason, attempt, delayMs,

@@ -29,6 +29,9 @@ const fs = require('node:fs');
 /** 申请后等待通过的窗口：超过仍未通过就显示为「已过期」（不是失败，只是还没同意） */
 const APPLY_PENDING_WINDOW_MS = 24 * 60 * 60 * 1000;
 
+/** 自动好友探查：每账号从 RPC 结束起冷却 10 分钟，手动读取不使用此状态。 */
+const ACCOUNT_COOLDOWN_MS = 10 * 60 * 1000;
+
 const POOL_VERSION = 2;
 
 /** @type {{version:number, items:Object<string,Object>, applies:Object<string,Object>}|null} */
@@ -67,6 +70,25 @@ function emptyPool() {
     // 每日自动读取等级的执行记录：{ lastRunDay, lastRunAt, lastAccountId, lastResult }
     autoRead: {},
   };
+}
+
+// 缺少申请令牌按分享链接失效处理；兼容旧文件里仅保存了错误说明的条目。
+function isExpiredShareLink(item) {
+  return item?.linkExpired === true || String(item?.lastApplyError || '').includes('Enter 回包未返回好友申请令牌');
+}
+
+function clearExpiredShareLink(item) {
+  delete item.linkExpired;
+  if (String(item.lastApplyError || '').includes('Enter 回包未返回好友申请令牌')) {
+    delete item.lastApplyError;
+    delete item.lastApplyErrorAt;
+  }
+}
+
+function computeEntryStatus(item, state, now = Date.now()) {
+  const status = computeStatus(state, now);
+  // 链接不可再申请不等于已有好友关系消失，申请记录和次数也保持原样。
+  return status !== 'friend' && isExpiredShareLink(item) ? 'dead' : status;
 }
 
 /** 等级筛选上限（游戏内等级上限，参考实现同样用 175 封顶） */
@@ -244,7 +266,7 @@ function loadPool() {
 function getItemsMissingProfile(limit = 20) {
   const pool = loadPool();
   return Object.values(pool.items)
-    .filter((item) => item && item.shareKey
+    .filter((item) => item && item.shareKey && !isExpiredShareLink(item)
     && (!(Number(item.level) > 0) || (!item.dogBreed && item.dogAbsent !== true)))
     .sort((a, b) => Number(a.updatedAt || 0) - Number(b.updatedAt || 0))
     .slice(0, Math.max(1, Number(limit) || 20));
@@ -255,19 +277,44 @@ function getAutoReadState() {
   return { ...(pool.autoRead || {}) };
 }
 
+function markAutoReadAccountCooldown(accountId, now = Date.now(), options = {}) {
+  const key = String(accountId ?? '');
+  if (!key) return;
+  const pool = loadPool();
+  const previous = pool.autoRead || {};
+  const accounts = { ...(previous.accounts || {}) };
+  const previousBatches = Number(accounts[key]?.roundBatches) || 0;
+  const completed = previousBatches + 1;
+  const roundDone = completed >= (options.batchesPerRound || 5);
+  accounts[key] = { ...accounts[key], lastAttemptAt: Number(now),
+    roundBatches: roundDone ? 0 : completed,
+    cooldownUntil: Number(now) + (roundDone ? (options.roundCooldownMs || 30 * 60 * 1000) : ACCOUNT_COOLDOWN_MS) };
+  pool.autoRead = { ...previous, accounts };
+  savePool();
+  return accounts[key];
+}
+
 function markAutoReadRun(info = {}) {
   const pool = loadPool();
   const previous = pool.autoRead || {};
   const nowMs = Number(info.now) > 0 ? Number(info.now) : Date.now();
   const accounts = (previous.accounts && typeof previous.accounts === 'object') ? { ...previous.accounts } : {};
   const accountId = String(info.lastAccountId || '');
-  // 每个账号单独记上次读取时间：读取后该账号冷却 24 小时，冷却结束才开新一轮
-  if (accountId) accounts[accountId] = { lastRunAt: nowMs };
+  // 每个账号单独记上次读取时间，供轮换时挑最久没用的那个
+  if (accountId) accounts[accountId] = { ...accounts[accountId], lastRunAt: nowMs };
+  const cycleStartedAt = Number(info.cycleStartedAt) > 0
+    ? Number(info.cycleStartedAt)
+    : (Number(previous.cycleStartedAt) || nowMs);
+  const readInCycle = Number.isFinite(Number(info.readInCycle))
+    ? Number(info.readInCycle)
+    : (Number(previous.readInCycle) || 0);
   pool.autoRead = {
     lastRunDay: dayKeyOf(),
     lastRunAt: nowMs,
     lastAccountId: accountId,
     lastResult: info.lastResult || {},
+    cycleStartedAt,
+    readInCycle,
     accounts,
   };
   savePool();
@@ -439,7 +486,10 @@ function upsertInviteItems(items) {
     else updated++;
     if (!shouldReplaceCard(existing, incoming)) continue;
 
-    if (incoming.shareKey && incoming.shareKey !== existing.shareKey) existing.shareKey = incoming.shareKey;
+    if (incoming.shareKey && incoming.shareKey !== existing.shareKey) {
+      existing.shareKey = incoming.shareKey;
+      clearExpiredShareLink(existing);
+    }
     if (incoming.openid) existing.openid = incoming.openid;
     if (incoming.shareSource) existing.shareSource = incoming.shareSource;
     if (incoming.docId) existing.docId = incoming.docId;
@@ -458,6 +508,7 @@ function markApplied(accountId, uid, extra = {}) {
   const key = String(uid);
   const shared = pool.items[key];
   if (shared) {
+    clearExpiredShareLink(shared);
     if (extra.shareKey) shared.shareKey = String(extra.shareKey);
     if (extra.cardTime && String(extra.cardTime) > (shared.cardTime || '')) shared.cardTime = String(extra.cardTime);
     if (extra.name) shared.name = String(extra.name);
@@ -540,10 +591,45 @@ function updateItemProfile(uid, extra = {}) {
     }
   }
   if (changed) {
+    // 读取成功就清掉上次的失败记录，面板上不会一直挂着旧错误
+    if ((extra.levelFetchedAt || extra.dogFetchedAt) && shared.lastReadError) {
+      delete shared.lastReadError;
+      delete shared.lastReadErrorAt;
+    }
     shared.updatedAt = Date.now();
     savePool();
   }
   return changed;
+}
+
+/**
+ * 记录一条失败原因（读取等级失败 / 加好友失败），让面板能看出这条为什么一直读不到、加不上。
+ *
+ * 用户 2026-11-23 要求：加好友时因为链接失效或其他原因失败、读取出错，都要同步进号池。
+ * kind='read' 记 lastReadError / readFailCount；kind='apply' 记 lastApplyError / applyFailCount。
+ */
+function markProfileError(uid, message, kind = 'read', options = {}) {
+  const pool = loadPool();
+  const key = String(uid);
+  const shared = pool.items[key];
+  if (!shared) return false;
+  const at = Date.now();
+  const text = String(message == null ? '' : message).slice(0, 240);
+  // 导入新卡片后，旧请求的失败不能覆盖新分享链接的状态。
+  if (options.shareKey && String(options.shareKey) !== String(shared.shareKey || '')) return false;
+  if (kind === 'apply') {
+    if (isExpiredShareLink(shared) || text.includes('Enter 回包未返回好友申请令牌')) shared.linkExpired = true;
+    shared.lastApplyError = text;
+    shared.lastApplyErrorAt = at;
+    shared.applyFailCount = (Number(shared.applyFailCount) || 0) + 1;
+  } else {
+    shared.lastReadError = text;
+    shared.lastReadErrorAt = at;
+    shared.readFailCount = (Number(shared.readFailCount) || 0) + 1;
+  }
+  shared.updatedAt = at;
+  savePool();
+  return true;
 }
 
 /**
@@ -679,7 +765,7 @@ function getStatusMap(accountId) {
   const now = Date.now();
   const map = new Map();
   for (const uid of Object.keys(pool.items)) {
-    map.set(uid, computeStatus(applies[uid], now));
+    map.set(uid, computeEntryStatus(pool.items[uid], applies[uid], now));
   }
   return map;
 }
@@ -693,7 +779,7 @@ function peekStatus(accountId, uid) {
   const key = String(uid);
   if (!pool.items[key]) return null;
   const applies = getAccountApplies(accountId);
-  return computeStatus(applies[key]);
+  return computeEntryStatus(pool.items[key], applies[key]);
 }
 
 /**
@@ -838,7 +924,7 @@ function computeFilterStats(accountId, filter = {}, options = {}) {
     if (level > 0 || breed) identified++;
     if (level > poolMaxLevel) poolMaxLevel = level;
 
-    const status = computeStatus(applies[String(item.uid)], now);
+    const status = computeEntryStatus(item, applies[String(item.uid)], now);
     const addable = Boolean(item.shareKey) && status === 'new';
     if (addable) addableTotal++;
     if (!addable) continue;
@@ -914,16 +1000,17 @@ function getPoolSnapshot(accountId) {
   for (const uid of Object.keys(pool.items)) {
     const item = pool.items[uid];
     const state = applies[uid];
-    const status = computeStatus(state, now);
+    const status = computeEntryStatus(item, state, now);
     summary.total++;
     summary[status] = (summary[status] || 0) + 1;
     list.push({
       ...item,
       status,
+      linkExpired: isExpiredShareLink(item),
       lastApplyAt: state ? state.lastApplyAt || null : null,
       applyCount: state ? state.applyCount || 0 : 0,
       deadAt: state ? state.deadAt || null : null,
-      deadReason: state ? state.deadReason || '' : '',
+      deadReason: state?.deadReason || (status === 'dead' && isExpiredShareLink(item) ? item.lastApplyError || '分享链接已失效：缺少好友申请令牌' : ''),
       hoursSinceApply: state && state.lastApplyAt
         ? Math.round(((now - state.lastApplyAt) / 3600000) * 10) / 10
         : null,
@@ -963,6 +1050,7 @@ function getPoolOverview() {
     const bucket = buckets.get(String(item.uid)) || { pending: 0, expired: 0, friend: 0, dead: 0 };
     return {
       ...item,
+      linkExpired: isExpiredShareLink(item),
       pendingCount: bucket.pending,
       expiredCount: bucket.expired,
       friendCount: bucket.friend,
@@ -970,9 +1058,9 @@ function getPoolOverview() {
     };
   }).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 
-  const visitClosed = entries.filter((item) => item.visitClosed && item.shareKey && item.deadCount === 0).length;
+  const visitClosed = entries.filter((item) => item.visitClosed && item.shareKey && item.deadCount === 0 && !item.linkExpired).length;
   // 正常 = 有 share_key、没有任何账号把它判成「不可加」、且不是拜访关闭
-  const valid = entries.filter((item) => item.shareKey && item.deadCount === 0 && !item.visitClosed).length;
+  const valid = entries.filter((item) => item.shareKey && item.deadCount === 0 && !item.visitClosed && !item.linkExpired).length;
   const summary = {
     total: entries.length,
     withKey: entries.filter((item) => Boolean(item.shareKey)).length,
@@ -995,12 +1083,15 @@ module.exports = {
   getItemsMissingProfile,
   getAutoReadState,
   markAutoReadRun,
+  markAutoReadAccountCooldown,
+  ACCOUNT_COOLDOWN_MS,
   DOG_BREEDS,
   NO_DOG,
   UNKNOWN_BREED,
   upsertInviteItems,
   markApplied,
   updateItemProfile,
+  markProfileError,
   markVisitClosed,
   markVisitOpen,
   markFriend,

@@ -356,6 +356,9 @@ class TsdkRuntime {
             this.loadedSha256 = actualHash;
             fs.mkdirSync(this.dataDir, { recursive: true });
             const { instance } = await WebAssembly.instantiate(wasm, this.createImports());
+            // Destruction can happen while instantiation is pending. Do not revive
+            // WASM references or run its bootstrap after the owning session ends.
+            if (this.destroyed) throw new Error('TSDK runtime has been destroyed');
             this.instance = instance;
             this.memory = instance.exports[OFFICIAL_EXPORTS.memory];
             this.exports = this.bindExports(instance.exports);
@@ -600,6 +603,7 @@ class TsdkRuntime {
             ready: this.ready,
             destroyed: this.destroyed,
             ...this.metrics,
+            memoryBytes: this.memory ? this.memory.buffer.byteLength : 0,
         };
     }
 

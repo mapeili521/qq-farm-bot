@@ -3,7 +3,9 @@ const { test } = require('node:test');
 const { createMaintenance, fileTransport, watchNapcatRequests } = require('../src/services/napcat-maintenance');
 const fs = require('node:fs');
 const os = require('node:os');
+const { spawnSync } = require('node:child_process');
 const path = require('node:path');
+const bashAvailable = spawnSync('bash', ['--version']).status === 0;
 
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'napcat-maintenance-'));
@@ -119,4 +121,66 @@ test('forced maintenance invalidates a create before its task is registered', as
   complete({ ok: true, text: async () => JSON.stringify({ data: { Credential: 'old' } }) });
   await assert.rejects(first, /自动维护/);
   assert.equal(login.hasActiveTasks(), false);
+});
+
+function containerShellFixture(t, { requestRestart }) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'napcat-container-maintenance-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = fs.readFileSync(path.join(__dirname, '../../napcat/docker-entrypoint.sh'), 'utf8');
+  const offset = source.indexOf('read_nonce() {');
+  assert.ok(offset >= 0, 'container maintenance function must exist');
+  const tail = source.slice(offset);
+  const childCommand = 'bash /app/entrypoint.sh "$@" &';
+  assert.ok(tail.includes(childCommand), 'replace only the real NapCat process with an isolated fixture');
+  const initialNonce = 'a'.repeat(48);
+  const nextNonce = 'b'.repeat(48);
+  fs.writeFileSync(path.join(dir, 'restart-request'), initialNonce);
+  fs.writeFileSync(path.join(dir, 'fixture-napcat.sh'), `#!/usr/bin/env bash
+set -eu
+trap 'printf terminated > "$maintenance_dir/fixture-terminated"; exit 0' TERM INT
+${requestRestart ? `sleep 0.1\nprintf '%s' '${nextNonce}' > "$maintenance_dir/restart-request"\nfor ((i=0; i<30; i++)); do sleep 0.1; done` : 'sleep 0.1'}
+exit ${requestRestart ? 0 : 9}
+`);
+  const harness = `set -euo pipefail
+maintenance_dir=$1
+request_file="$maintenance_dir/restart-request"
+fixture_entrypoint="$maintenance_dir/fixture-napcat.sh"
+export maintenance_dir
+export TMPDIR="$maintenance_dir"
+printf '%s' "$$" > "$maintenance_dir/fixture-owner-pid"
+kill() {
+  printf '%s\\n' "$*" >> "$maintenance_dir/fixture-signals"
+  builtin kill "$@"
+}
+${tail.replace(childCommand, 'bash "$fixture_entrypoint" &')}`;
+  const harnessPath = path.join(dir, 'maintenance.sh');
+  fs.writeFileSync(harnessPath, harness);
+  const execution = spawnSync('bash', [harnessPath.replace(/\\/g, '/'), dir.replace(/\\/g, '/')], {
+    encoding: 'utf8', timeout: 15000, windowsHide: true,
+  });
+  return {
+    ...execution,
+    initialNonce,
+    ownerPid: fs.readFileSync(path.join(dir, 'fixture-owner-pid'), 'utf8'),
+    ack: JSON.parse(fs.readFileSync(path.join(dir, 'restart-ack.json'), 'utf8')),
+    signals: fs.existsSync(path.join(dir, 'fixture-signals')) ? fs.readFileSync(path.join(dir, 'fixture-signals'), 'utf8').trim().split('\n') : [],
+  };
+}
+
+test('container maintenance watcher signals its owning shell and exits for restart', { skip: !bashAvailable }, (t) => {
+  const result = containerShellFixture(t, { requestRestart: true });
+  assert.equal(result.error, undefined, result.error?.message);
+  assert.equal(result.status, 75, result.stderr);
+  assert.match(result.ownerPid, /^[1-9]\d*$/);
+  assert.ok(result.signals.includes(`-USR1 ${result.ownerPid}`), `signals: ${result.signals.join(', ')}`);
+  assert.ok(result.signals.some(signal => /^-TERM [1-9]\d*$/.test(signal)), 'restart stops only the isolated NapCat child');
+  assert.equal(result.ack.nonce, result.initialNonce, 'startup ack cannot acknowledge a request arriving after startup');
+});
+
+test('container maintenance preserves a child exit without issuing a restart signal', { skip: !bashAvailable }, (t) => {
+  const result = containerShellFixture(t, { requestRestart: false });
+  assert.equal(result.error, undefined, result.error?.message);
+  assert.equal(result.status, 9, result.stderr);
+  assert.ok(result.signals.every(signal => !signal.startsWith('-USR1 ')));
+  assert.equal(result.ack.nonce, result.initialNonce);
 });

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { CaptureConfig, SystemConfig } from '@/composables/useAdminSystemConfig'
+import MemoryDiagnosticsPanel from '@/components/admin/MemoryDiagnosticsPanel.vue'
 import BaseButton from '@/components/ui/BaseButton.vue'
 import BaseInput from '@/components/ui/BaseInput.vue'
 import BaseSwitch from '@/components/ui/BaseSwitch.vue'
@@ -176,6 +177,8 @@ const localCaptureConfig = defineModel<CaptureConfig>('localCaptureConfig', { re
         </div>
       </div>
 
+      <MemoryDiagnosticsPanel v-if="props.section === 'system' && !readonly" />
+
       <div v-if="props.section === 'capture'" class="border border-gray-200 rounded-lg bg-white p-4 dark:border-gray-700 dark:bg-gray-800">
         <h4 class="mb-3 flex items-center gap-2 text-base text-gray-900 font-bold dark:text-gray-100">
           <div class="i-carbon-data-connected" />
@@ -243,12 +246,19 @@ const localCaptureConfig = defineModel<CaptureConfig>('localCaptureConfig', { re
           </div>
         </div>
 
+        <div class="mt-4 grid gap-3 sm:grid-cols-2">
+          <BaseInput v-model="localCaptureConfig.displayHost" label="展示 IP / 域名" placeholder="留空使用自动获取的地址" />
+          <BaseInput v-model="localCaptureConfig.displayPort" label="展示端口" placeholder="留空使用实际代理端口" />
+          <div class="text-xs opacity-70 sm:col-span-2">仅修改抓包登录弹窗的显示和复制内容，不改变实际监听地址、端口或连接配置。</div>
+          <div class="sm:col-span-2">
+            <BaseSwitch v-model="localCaptureConfig.showAllAddresses" label="显示全部可用地址" />
+          </div>
+        </div>
         <div class="mt-3 flex flex-wrap justify-end gap-2">
           <BaseButton
             variant="secondary"
             size="sm"
             :loading="captureConfigTesting"
-            :disabled="localCaptureConfig.embedded && localCaptureConfig.running === false"
             @click="$emit('testCapture')"
           >
             <span class="i-carbon-connection-signal" />

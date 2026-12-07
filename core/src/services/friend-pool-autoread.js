@@ -1,32 +1,18 @@
-/**
- * 好友号池：空闲时自动补读等级/犬种（少量多次、多账号分摊）。
- *
- * 设计要点（用户 2026-11-23 需求）：
- * - 不再按「每天多少条」限额，改成按账号：一个账号跑完一轮（把缺的资料补齐）后
- *   进入 24 小时冷却，冷却结束才能再用这个账号开新一轮；
- * - 每批只读 ITEMS_PER_BATCH 条，读完歇一会儿再读下一批，避免影响账号巡查/自动任务；
- * - 有自动任务在跑、或者马上要跑，就先等空闲（worker 内 waitForAutomationQuiet），
- *   等不到就放弃这一轮、留给下一次 tick；
- * - 多个账号轮着用：优先挑最久没用的可用账号，它不可用再换下一个。
- */
+/** 北京时间夜间串行补读；账号批次与冷却持久化。 */
 const friendPool = require('./friend-pool');
+const { ACCOUNT_COOLDOWN_MS } = friendPool;
+const { getAutoReadWindow } = require('./friend-pool-read-window');
 const { createModuleLogger } = require('./logger');
 
 const log = createModuleLogger('friend-pool-autoread');
 
-/** 每批只读几条：少量，worker 里每条之间还有 500ms 间隔 */
-const ITEMS_PER_BATCH = 2;
-/** 一个账号跑完一轮后的冷却时间：24 小时 */
-const ACCOUNT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
-/** 两次 tick 之间至少隔 2 分钟，避免频繁触发 */
-const MIN_TICK_GAP_MS = 2 * 60 * 1000;
-/** 每批之间的休息时间：15~30 秒随机 */
-const BATCH_GAP_MIN_MS = 15 * 1000;
-const BATCH_GAP_MAX_MS = 30 * 1000;
+const ITEMS_PER_BATCH = 10;
+const BATCHES_PER_ROUND = 5;
+const ROUND_COOLDOWN_MS = 30 * 60 * 1000;
 /** 单条读取之间的间隔（传给 worker） */
 const PER_ITEM_DELAY_MS = 500;
-/** 一个账号不可用时最多换几个账号试 */
-const MAX_ACCOUNT_TRIES = 3;
+/** 一批里最多换几个账号试 */
+const MAX_ACCOUNT_TRIES = Infinity;
 
 /**
  * 运行态：主进程里正在跑的自动补读（页面轮询展示「正在读取 / 最近结果」）。
@@ -41,15 +27,6 @@ const runtime = {
   accounts: [],
   lastError: '',
 };
-
-function resetRuntime() {
-  runtime.running = false;
-  runtime.startedAt = 0;
-  runtime.read = 0;
-  runtime.batches = 0;
-  runtime.accounts = [];
-  runtime.lastError = '';
-}
 
 function dayKey(now = Date.now()) {
   const d = new Date(now);
@@ -66,22 +43,11 @@ function shuffle(list) {
   return out;
 }
 
-function sleep(ms, deps) {
-  if (typeof deps.sleep === 'function') return deps.sleep(ms);
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function randomGap() {
-  return BATCH_GAP_MIN_MS + Math.floor(Math.random() * (BATCH_GAP_MAX_MS - BATCH_GAP_MIN_MS + 1));
-}
-
-/** 账号上次读取时间 → 冷却结束时间 */
-function accountCooldown(state, accountId, nowMs = Date.now()) {
-  const perAccount = (state && state.accounts && typeof state.accounts === 'object') ? state.accounts : {};
-  const info = perAccount[String(accountId)] || {};
+/** 旧记录没有 cooldownUntil 时，以该账号历史 lastRunAt 兼容推导。 */
+function accountCooldownUntil(info = {}) {
+  if (Number.isFinite(Number(info.cooldownUntil))) return Number(info.cooldownUntil);
   const lastRunAt = Number(info.lastRunAt) || 0;
-  const nextEligibleAt = lastRunAt > 0 ? lastRunAt + ACCOUNT_COOLDOWN_MS : 0;
-  return { lastRunAt, nextEligibleAt, cooling: nextEligibleAt > nowMs };
+  return lastRunAt ? lastRunAt + ACCOUNT_COOLDOWN_MS : 0;
 }
 
 /**
@@ -89,48 +55,59 @@ function accountCooldown(state, accountId, nowMs = Date.now()) {
  * @param {{
  *   accounts?: Array<{id:any,name?:string,platform?:string}>,
  *   callWorkerApi?: Function,
+ *   isAccountAvailable?: (accountId:string)=>boolean,
  *   sleep?: (ms:number)=>Promise<void>,
  *   now?: ()=>number
  * }} deps
  */
 async function maybeRunDailyAutoRead(deps = {}) {
   const { accounts, callWorkerApi, now = () => Date.now() } = deps;
+  if (runtime.running) return { skipped: true, reason: '自动补读正在进行中' };
   if (typeof callWorkerApi !== 'function') return { skipped: true, reason: '没有可用的 worker 调用入口' };
 
   const state = friendPool.getAutoReadState() || {};
-  if (state.lastRunAt && now() - Number(state.lastRunAt) < MIN_TICK_GAP_MS) {
-    return { skipped: true, reason: '距上一条读取不足 2 分钟' };
-  }
+  const nowMs = now();
+  const window = getAutoReadWindow(nowMs);
+  if (!window.windowActive) return { skipped: true, reason: '等待北京时间 02:00–06:00', ...window };
+  const items = friendPool.getItemsMissingProfile(Number.MAX_SAFE_INTEGER);
+  if (!items.length) return { skipped: true, reason: '号池资料已齐全', ...window };
 
-  const items = friendPool.getItemsMissingProfile(5000);
-  if (items.length === 0) return { skipped: true, reason: '号池资料已齐全' };
-
+  // 所有微信账号都能读（号池共享，不挑「谁加的好友」）
   const wxAccounts = (Array.isArray(accounts) ? accounts : [])
     .filter((account) => account && (account.platform === 'wx' || account.platform === 'wechat' || !account.platform));
   if (wxAccounts.length === 0) return { skipped: true, reason: '没有微信账号' };
 
-  const nowMs = now();
-  const candidates = shuffle(wxAccounts)
-    .map((account) => ({ account, ...accountCooldown(state, account.id, nowMs) }))
-    .filter((entry) => !entry.cooling)
-    .sort((a, b) => a.lastRunAt - b.lastRunAt);
-  if (candidates.length === 0) {
-    const nextEligibleAt = Math.min(...wxAccounts.map((account) => accountCooldown(state, account.id, nowMs).nextEligibleAt));
-    return {
-      skipped: true,
-      reason: '所有微信账号都在 24 小时冷却中',
-      nextEligibleAt,
-    };
-  }
+  const perAccount = (state.accounts && typeof state.accounts === 'object') ? state.accounts : {};
+  // 轮换：最久没用的账号优先；没记录过的打散后排后面
+  const accountOrder = shuffle(wxAccounts)
+    .map((account) => ({ account, lastRunAt: Number((perAccount[String(account.id)] || {}).lastRunAt) || 0 }))
+    .sort((a, b) => a.lastRunAt - b.lastRunAt)
+    .map((entry) => entry.account);
+  const unavailable = new Set();
+  const isOnline = (account) => typeof deps.isAccountAvailable !== 'function'
+    || deps.isAccountAvailable(String(account.id));
+  // 每次筛选和 RPC 前均重新读取持久状态，不能复用 tick 开始时的快照。
+  const cooldownUntil = (account) => accountCooldownUntil(
+    (friendPool.getAutoReadState().accounts || {})[String(account.id)],
+  );
+  const isAvailable = (account) => !unavailable.has(String(account.id))
+    && isOnline(account) && cooldownUntil(account) <= now();
+  const unavailableResult = (lastError = '') => {
+    const pending = accountOrder.filter(isOnline).map(cooldownUntil).filter(until => until > now());
+    return pending.length
+      ? { reason: '账号都不可用：自动好友探查账号冷却中', nextAvailableAt: Math.min(...pending) }
+      : { reason: `账号都不可用：${lastError || '没有在线账号'}` };
+  };
 
   let read = 0;
   let batches = 0;
   let cursor = 0;
+  let interrupted = false;
+  let stopped = {};
   const usedAccounts = [];
-  const accountOrder = candidates.map((entry) => entry.account).slice(0, MAX_ACCOUNT_TRIES);
 
   runtime.running = true;
-  runtime.startedAt = now();
+  runtime.startedAt = nowMs;
   runtime.finishedAt = 0;
   runtime.read = 0;
   runtime.batches = 0;
@@ -138,8 +115,9 @@ async function maybeRunDailyAutoRead(deps = {}) {
   runtime.lastError = '';
 
   try {
-    while (cursor < items.length) {
-      const chunk = items.slice(cursor, cursor + ITEMS_PER_BATCH);
+    while (cursor < items.length && getAutoReadWindow(now()).windowActive && now() < window.windowEndAt) {
+      const size = Math.min(ITEMS_PER_BATCH, items.length - cursor);
+      const chunk = items.slice(cursor, cursor + size);
       const payload = chunk.map((item) => ({
         uid: item.uid,
         openid: item.openid,
@@ -151,40 +129,69 @@ async function maybeRunDailyAutoRead(deps = {}) {
       let result = null;
       let usedAccountId = '';
       let lastError = '';
-      const rotate = batches % accountOrder.length;
-      for (let attempt = 0; attempt < accountOrder.length; attempt += 1) {
-        const account = accountOrder[(rotate + attempt) % accountOrder.length];
+      const candidates = accountOrder.filter(isAvailable);
+      const rotate = candidates.length ? batches % candidates.length : 0;
+      let tries = 0;
+      for (let attempt = 0; attempt < candidates.length && tries < MAX_ACCOUNT_TRIES; attempt += 1) {
+        const account = candidates[(rotate + attempt) % candidates.length];
         const accountId = String(account.id);
+        // 每次 RPC 前重新读 manager 的实时连接状态，重试期间也可能离线。
+        if (!getAutoReadWindow(now()).windowActive || now() >= window.windowEndAt) break;
+        if (!isAvailable(account)) continue;
+        tries += 1;
         try {
-          result = await callWorkerApi(accountId, 'fetchSharerLevels', payload, {
+          const response = await callWorkerApi(accountId, 'fetchSharerLevels', payload, {
             delayMs: PER_ITEM_DELAY_MS,
             autoRead: true,
+            windowEndAt: window.windowEndAt,
           }, { _timeoutMs: 180000 });
+          const total = Math.max(0, Math.min(size, Math.trunc(Number(response?.total) || 0)));
+          // 中断或零进度账号本轮隔离，避免重连抖动造成反复选择、无限重试。
+          if (response?.interrupted || total === 0) unavailable.add(accountId);
+          if (total === 0) {
+            lastError = response?.interrupted ? '账号读取中断' : '账号读取无进度';
+            runtime.lastError = lastError;
+            continue;
+          }
+          result = { ...response, total };
           usedAccountId = accountId;
           break;
         } catch (error) {
           lastError = String(error && error.message ? error.message : error);
           runtime.lastError = lastError;
-          // 账号没在跑/被别的任务占着：换下一个账号试这批
-          if (!/账号未运行|automation_busy|正在执行|繁忙|busy/i.test(lastError)) throw error;
+          // 连接异常、未运行或繁忙时换号；其他业务异常仍向上报告。
+          const connectionError = ['offline', 'auth', 'connection', 'disconnected', 'network'].includes(error?.errorType)
+            || /^(CONNECTION_CLOSED|ECONNRESET|ECONNREFUSED|EPIPE|ENOTCONN)$/.test(String(error?.code || ''))
+            || /账号未运行|离线|断线|断开|未连接|连接|会话.*断开|未登录|登录失效|请重新登录|connection|disconnect|socket|ECONN|EPIPE|not\s*connected|network/i.test(lastError);
+          if (connectionError) unavailable.add(accountId);
+          if (!connectionError && error?.errorType !== 'automation_busy'
+              && !/automation_busy|正在执行|繁忙|busy/i.test(lastError)) throw error;
           log.info(`账号 ${accountId} 暂不可用（${lastError}），换下一个账号`, {
             module: 'friend', event: '自动读等级跳过账号',
           });
+        } finally {
+          // 已发起 RPC 的成功、失败、繁忙、超时或中断都从结束时开始冷却。
+          friendPool.markAutoReadAccountCooldown(accountId, now(), { batchesPerRound: BATCHES_PER_ROUND, roundCooldownMs: ROUND_COOLDOWN_MS });
         }
       }
       if (!result) {
+        stopped = unavailableResult(lastError);
+        if (read > 0) {
+          interrupted = true;
+          break;
+        }
         return {
           skipped: true,
-          reason: `账号都不可用：${lastError}`,
-          nextEligibleAt: now() + MIN_TICK_GAP_MS,
+          ...stopped,
         };
       }
 
       const ok = Number(result.ok) || 0;
       const failed = Number(result.failed) || 0;
-      read += chunk.length;
+      const completed = result.total;
+      read += completed;
       batches += 1;
-      cursor += chunk.length;
+      cursor += completed;
       if (!usedAccounts.includes(usedAccountId)) usedAccounts.push(usedAccountId);
       runtime.read = read;
       runtime.batches = batches;
@@ -192,56 +199,74 @@ async function maybeRunDailyAutoRead(deps = {}) {
 
       friendPool.markAutoReadRun({
         lastAccountId: usedAccountId,
-        itemsRead: chunk.length,
+        itemsRead: completed,
         batches: 1,
         lastResult: { total: result.total, ok, failed },
         now: now(),
       });
-      log.info(`已读 ${chunk.length} 条（成功 ${ok}，失败 ${failed}），账号 ${usedAccountId}`, {
+      log.info(`已读 ${completed} 条（成功 ${ok}，失败 ${failed}），账号 ${usedAccountId}；每批最多 ${ITEMS_PER_BATCH} 人`, {
         module: 'friend', event: '自动读等级批次', result: ok > 0 ? 'ok' : 'failed',
       });
 
       if (cursor >= items.length) break;
-      await sleep(randomGap(), deps);
+      if (!accountOrder.some(isAvailable)) {
+        stopped = unavailableResult();
+        interrupted = true;
+        break;
+      }
+
     }
   } finally {
     runtime.running = false;
-    runtime.finishedAt = Date.now();
+    runtime.finishedAt = now();
   }
 
   let missing = 0;
   try {
-    missing = friendPool.getItemsMissingProfile(5000).length;
+    missing = friendPool.getItemsMissingProfile(Number.MAX_SAFE_INTEGER).length;
   } catch (_) {
     missing = 0;
   }
-  return { ok: true, read, batches, accounts: usedAccounts, remaining: missing };
+  return {
+    ok: true,
+    ...stopped,
+    interrupted,
+    read,
+    batches,
+    accounts: usedAccounts,
+    remaining: missing,
+    ...getAutoReadWindow(now()),
+  };
 }
 
 /**
- * 自动补读状态（给页面展示）：内存里的当前进度 + 每个账号的 24 小时冷却。
+ * 自动补读状态（给页面展示）：内存里的当前进度、北京时间窗口与账号冷却。
  */
 function getAutoReadStatus(nowMs = Date.now()) {
   const state = friendPool.getAutoReadState() || {};
   let missing = 0;
   try {
-    missing = friendPool.getItemsMissingProfile(5000).length;
+    missing = friendPool.getItemsMissingProfile(Number.MAX_SAFE_INTEGER).length;
   } catch (_) {
     missing = 0;
   }
+  const window = getAutoReadWindow(nowMs);
   const perAccount = (state.accounts && typeof state.accounts === 'object') ? state.accounts : {};
   const accounts = Object.keys(perAccount).map((accountId) => {
     const info = perAccount[accountId] || {};
-    const lastRunAt = Number(info.lastRunAt) || 0;
-    const nextEligibleAt = lastRunAt > 0 ? lastRunAt + ACCOUNT_COOLDOWN_MS : 0;
+    const cooldownUntil = accountCooldownUntil(info);
     return {
       accountId,
-      lastRunAt,
-      nextEligibleAt,
-      remainingMs: Math.max(0, nextEligibleAt - nowMs),
+      lastRunAt: Number(info.lastRunAt) || 0,
+      roundBatches: Number(info.roundBatches) || 0,
+      cooldownUntil,
+      cooldownRemainingMs: Math.max(0, cooldownUntil - nowMs),
+      coolingDown: cooldownUntil > nowMs,
     };
-  }).sort((a, b) => a.nextEligibleAt - b.nextEligibleAt);
-  const cooling = accounts.filter((entry) => entry.remainingMs > 0);
+  }).sort((a, b) => a.lastRunAt - b.lastRunAt);
+  const coolingAccounts = accounts.filter(account => account.coolingDown);
+  const nextAvailableAt = coolingAccounts.length
+    ? Math.min(...coolingAccounts.map(account => account.cooldownUntil)) : 0;
   return {
     running: runtime.running,
     startedAt: runtime.startedAt,
@@ -255,9 +280,12 @@ function getAutoReadStatus(nowMs = Date.now()) {
     lastResult: state.lastResult || null,
     missing,
     accounts,
-    nextEligibleAt: cooling.length > 0 ? Math.min(...cooling.map((entry) => entry.nextEligibleAt)) : 0,
-    cooldownMs: ACCOUNT_COOLDOWN_MS,
-    minTickGapMs: MIN_TICK_GAP_MS,
+    ...window,
+    batchesPerRound: BATCHES_PER_ROUND,
+    batchGapMs: ACCOUNT_COOLDOWN_MS,
+    roundCooldownMs: ROUND_COOLDOWN_MS,
+    accountCooldownMs: ACCOUNT_COOLDOWN_MS,
+    nextAvailableAt,
   };
 }
 
@@ -266,6 +294,8 @@ module.exports = {
   dayKey,
   getAutoReadStatus,
   ITEMS_PER_BATCH,
-  ACCOUNT_COOLDOWN_MS,
+  BATCHES_PER_ROUND,
+  ROUND_COOLDOWN_MS,
   MAX_ACCOUNT_TRIES,
+  ACCOUNT_COOLDOWN_MS,
 };

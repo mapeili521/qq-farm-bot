@@ -9,7 +9,8 @@
  */
 const { CONFIG } = require('../config/config');
 const { getShareFilePath } = require('../config/runtime-paths');
-const { sendMsgAsync } = require('../utils/network');
+const network = require('../utils/network');
+const { sendMsgAsync } = network;
 const { types } = require('../utils/proto');
 const { toLong, log, logWarn, sleep } = require('../utils/utils');
 const { readTextFile, writeTextFileAtomic } = require('./json-db');
@@ -44,6 +45,13 @@ function isVisitSwitchError(message) {
 
 const VISIT_SWITCH_HINT = '未开启「好友功能 · 点击分享链接可拜访好友」：请到游戏 设置 → 好友功能 里打开该开关后再试';
 
+// 分享链接本身失效（过期 / 被撤销 / 目标不存在）：重试没有意义，直接标记不可加
+const DEAD_LINK_PATTERN = /失效|过期|不存在|无效|已撤销|not\s*exist|invalid|expired/i;
+
+function isDeadLinkError(message) {
+  return DEAD_LINK_PATTERN.test(String(message || ''));
+}
+
 // 开关状态缓存：前端按 10 条一批提交，不缓存的话每批都要多读一次设置
 const VISIT_SWITCH_TTL_MS = 5 * 60 * 1000;
 let visitSwitchCache = { value: null, ts: 0 };
@@ -56,7 +64,7 @@ let visitSwitchCache = { value: null, ts: 0 };
  * @param {boolean} [forceRefresh]
  * @returns {Promise<boolean|null>} true=开启 false=关闭 null=读不到（不影响主流程）
  */
-async function readVisitSwitchEnabled(forceRefresh = false) {
+async function readVisitSwitchEnabled(forceRefresh = false, options = {}) {
   if (!forceRefresh && visitSwitchCache.value !== null && Date.now() - visitSwitchCache.ts < VISIT_SWITCH_TTL_MS) {
     return visitSwitchCache.value;
   }
@@ -70,6 +78,7 @@ async function readVisitSwitchEnabled(forceRefresh = false) {
     visitSwitchCache = { value: enabled, ts: Date.now() };
     return enabled;
   } catch (err) {
+    if (options.stopOnSessionError && isProfileSessionError(err)) throw err;
     logWarn('邀请', `读取好友拜访开关失败（不影响本次申请）: ${err.message}`);
     return null;
   }
@@ -83,7 +92,7 @@ async function readVisitSwitchEnabled(forceRefresh = false) {
  *
  * @returns {Promise<boolean>} 是否已确认开启
  */
-async function enableVisitSwitch() {
+async function enableVisitSwitch(options = {}) {
   visitSwitchCache = { value: null, ts: 0 };
   try {
     if (!types.SetUserSettingsRequest) return false;
@@ -92,10 +101,14 @@ async function enableVisitSwitch() {
     ).finish();
     await sendMsgAsync('gamepb.userpb.UserService', 'SetUserSettings', body);
   } catch (err) {
+    if (options.stopOnSessionError && isProfileSessionError(err)) throw err;
     logWarn('邀请', `自动打开拜访好友开关失败: ${err.message}`);
     return false;
   }
-  const confirmed = await readVisitSwitchEnabled(true);
+  if (options.stopOnSessionError && !network.isConnected()) {
+    throw Object.assign(new Error('会话未连接'), { code: 'CONNECTION_CLOSED' });
+  }
+  const confirmed = await readVisitSwitchEnabled(true, options);
   return confirmed === true;
 }
 
@@ -103,11 +116,14 @@ async function enableVisitSwitch() {
  * 确保拜访好友开关是开着的：没开就自动打开
  * @returns {Promise<boolean|null>} true=已开启 false=尝试后仍未开启 null=读不到状态
  */
-async function ensureVisitSwitch() {
-  const state = await readVisitSwitchEnabled();
+async function ensureVisitSwitch(options = {}) {
+  const state = await readVisitSwitchEnabled(false, options);
   if (state !== false) return state;
+  if (options.stopOnSessionError && !network.isConnected()) {
+    throw Object.assign(new Error('会话未连接'), { code: 'CONNECTION_CLOSED' });
+  }
   log('邀请', '检测到「点击分享链接可拜访好友」未开启，自动打开...');
-  const opened = await enableVisitSwitch();
+  const opened = await enableVisitSwitch(options);
   if (opened) log('邀请', '已自动开启拜访好友开关，继续加好友');
   return opened;
 }
@@ -159,9 +175,16 @@ function parseShareLink(raw) {
   return result;
 }
 
-/**
- * 读取 share.txt，去重后返回邀请码列表
- */
+// 会话错误属于当前账号，不能写成目标用户的资料错误。
+function isProfileSessionError(error) {
+  const code = String((error && error.code) || '');
+  const errorType = String((error && error.errorType) || '');
+  if (['CONNECTION_CLOSED', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'ENOTCONN'].includes(code)) return true;
+  if (['offline', 'auth', 'connection', 'disconnected', 'network'].includes(errorType)) return true;
+  const message = String((error && error.message) || error || '');
+  return /未连接|连接(?:已经|已)?(?:断开|关闭|结束|改变|释放)|连接未打开|断线|网络未就绪|会话(?:已)?断开|尚未登录|未登录|登录失效|请重新登录|not\s*connected|socket\s*(?:closed|hang\s*up)|websocket.*(?:closed|not open)/i.test(message);
+}
+
 /**
  * 批量读取分享人等级 / 昵称并写回号池（不发送好友申请）。
  *
@@ -169,7 +192,8 @@ function parseShareLink(raw) {
  *
  * @param {Array<{uid:string, shareKey?:string, share_key?:string}>} items
  * @param {{delayMs?:number}} [options]
- * @returns {Promise<{total:number, ok:number, failed:number, results:Array}>}
+ * 断线时 results 只含已完成的顺序前缀，total = results.length；当前断线目标留给调用方重试。
+ * @returns {Promise<{total:number, ok:number, failed:number, visitClosed:number, interrupted:boolean, results:Array}>}
  */
 async function fetchLevelsForItems(items, options = {}) {
   const list = (Array.isArray(items) ? items : []).filter(Boolean);
@@ -178,18 +202,29 @@ async function fetchLevelsForItems(items, options = {}) {
     ? Math.min(rawDelay, 5000)
     : 300;
   const results = [];
+  let interrupted = false;
+  const shouldStop = () => {
+    if (!network.isConnected()) interrupted = true;
+    if (options.autoRead === true) {
+      const { isAutoReadWindow } = require('./friend-pool-read-window');
+      if (!isAutoReadWindow() || (Number(options.windowEndAt) > 0 && Date.now() >= Number(options.windowEndAt))) interrupted = true;
+    }
+    return interrupted;
+  };
 
   // 先确保己方「点击分享链接可拜访好友」是开的（有 10 分钟缓存，失败忽略）：
   // 这样后面再撞 1002007，就能确定是对方关闭了拜访，而不是我们自己的开关没开。
-  if (list.length > 0) {
+  if (list.length > 0 && !shouldStop()) {
     try {
-      await ensureVisitSwitch();
-    } catch (_) {
-      // 打不开也不影响读取，Enter 会给出真实错误
+      await ensureVisitSwitch({ stopOnSessionError: true });
+    } catch (error) {
+      if (isProfileSessionError(error)) interrupted = true;
+      // 普通开关错误不影响读取，Enter 会给出真实错误
     }
   }
 
   for (let i = 0; i < list.length; i++) {
+    if (shouldStop()) break;
     const item = list[i] || {};
     const uid = String(item.uid || '').trim();
     const shareKey = String(item.shareKey || item.share_key || '').trim();
@@ -222,13 +257,19 @@ async function fetchLevelsForItems(items, options = {}) {
         }
       }
       results.push({ uid, ok: true, level: info.level, name: info.name, dogBreed: info.dogBreed });
+      if (info.interrupted) interrupted = true;
     } catch (error) {
+      if (isProfileSessionError(error) || shouldStop()) {
+        interrupted = true;
+        break;
+      }
       const message = (error && error.message) || '读取等级失败';
       // 1002007 不需要加好友就能确认：Enter 被拒就是对方关闭了拜访。
       // 命中时写回号池，面板上直接显示「拜访关闭」，不必先尝试申请一次。
       if (isVisitSwitchError(message)) {
         try {
           friendPool.markVisitClosed(uid, message);
+          friendPool.markProfileError(uid, '拜访关闭（1002007）：对方未开放拜访', 'read');
         } catch (_) {
           // 号池写入失败不影响本条结果
         }
@@ -240,17 +281,26 @@ async function fetchLevelsForItems(items, options = {}) {
         });
         logWarn('邀请', `读取等级发现对方拜访关闭 uid=${uid}: ${message}`);
       } else {
+        // 目标级读取失败（链接失效等）同步进号池，面板能看到原因
+        try {
+          friendPool.markProfileError(uid, message, 'read');
+        } catch (_) {
+          // 号池写入失败不影响本条结果
+        }
         results.push({ uid, ok: false, error: message });
         logWarn('邀请', `读取等级失败 uid=${uid}: ${message}`);
       }
     }
+    // Enter 已成功的资料先保存；即便 Leave 期间掉线，也不丢掉该成功结果。
+    if (shouldStop()) break;
     if (delayMs > 0 && i < list.length - 1) await sleep(delayMs);
   }
   return {
-    total: list.length,
+    total: results.length,
     ok: results.filter(r => r.ok).length,
     failed: results.filter(r => !r.ok).length,
     visitClosed: results.filter(r => r.visitClosed).length,
+    interrupted,
     results,
   };
 }
@@ -330,17 +380,19 @@ async function enterSharer(uid, shareKey) {
   const applyToken = String(reply.apply_token || '');
   const dog = readDogBreed(reply);
 
-  // 退出对方农场，避免会话停留在别人家里（失败不影响结果）
+  // 退出对方农场，避免会话停留在别人家里（失败不影响已读取的资料）
+  let interrupted = !network.isConnected();
   try {
+    if (interrupted) return { level, name, gid, applyToken, dogBreed: dog.dogBreed, dogAbsent: dog.dogAbsent, interrupted };
     const leave = types.VisitLeaveRequest.encode(
       types.VisitLeaveRequest.create({ host_gid: toLong(uid) })
     ).finish();
     await sendMsgAsync('gamepb.visitpb.VisitService', 'Leave', leave);
-  } catch (_) {
-    // ignore
+  } catch (error) {
+    interrupted = isProfileSessionError(error);
   }
 
-  return { level, name, gid, applyToken, dogBreed: dog.dogBreed, dogAbsent: dog.dogAbsent };
+  return { level, name, gid, applyToken, dogBreed: dog.dogBreed, dogAbsent: dog.dogAbsent, interrupted };
 }
 
 /**
@@ -390,6 +442,7 @@ async function fetchSharerLevel(uid, shareKey) {
   return {
     level: info.level, name: info.name, gid: info.gid,
     dogBreed: info.dogBreed || '', dogAbsent: info.dogAbsent === true,
+    interrupted: info.interrupted === true,
   };
 }
 
@@ -734,7 +787,7 @@ async function applyInviteList(items, options = {}) {
         // 之前申请过、超过 24 小时仍未通过：不再浪费每日次数
         results.push({
           uid, openid: openId, ok: false, skipped: true, poolSkipped: true,
-          error: '号池标记不可加：上次申请超过 24 小时未通过',
+          error: '号池标记不可加：分享链接已失效或申请已被拒绝',
         });
       } else if (poolStatus === 'pending') {
         // 24 小时内已申请过，等待通过即可，不重复发
@@ -792,6 +845,15 @@ async function applyInviteList(items, options = {}) {
           switchBlocked = true;
           row.switchBlocked = true;
           logWarn('邀请', `${VISIT_SWITCH_HINT}（已处理 ${i + 1}/${list.length}）`);
+        } else {
+          // 申请失败（链接失效、对方不可加等）：同步进号池，面板能看到原因；
+          // 链接失效这类重试也没用的，直接标记为不可加，避免反复浪费每日次数
+          try {
+            friendPool.markProfileError(uid, row.error, 'apply', { shareKey });
+            if (isDeadLinkError(row.error)) friendPool.markDead(accountId, uid, `分享链接失效：${row.error}`);
+          } catch (_) {
+            // 号池写入失败不影响本条结果
+          }
         }
         results.push(row);
       }

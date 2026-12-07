@@ -26,6 +26,7 @@ function createDataProvider(deps) {
         restartWorker,
         getResourceStatus,
         scheduleAutoCodeRefresh,
+        stopAutoCodeRefresh,
         refreshAccountCode
     } = deps;
 
@@ -117,6 +118,44 @@ function createDataProvider(deps) {
                 if (worker && worker.process) worker.process.send(message);
             } catch { /* worker 已退出 */ }
         }
+    }
+
+    /**
+     * 取消该账号已排程的自动刷新 Code / 自动重登，再停 Worker。
+     * 顺序不能反：自动刷新成功后走 restartWorker，会把刚停掉的号重新拉起来，
+     * 表现就是「手动停止停不了，账号又变回运行中」。
+     */
+    function stopAccountNow(ref) {
+        const id = resolveAccountId(ref);
+        const account = findAccount(id || ref);
+        if (!account) return { ok: false, key: '', pending: null };
+        const key = String(id || account.id);
+        if (typeof stopAutoCodeRefresh === 'function') {
+            try { stopAutoCodeRefresh(key); } catch { }
+        }
+        // 托管模式下这里注入的是 stopAccountWorker(account)，必须传账号对象而不是 id
+        let pending = null;
+        try { pending = stopWorker(account); } catch (error) {
+            pending = Promise.reject(error);
+        }
+        // 用户手动停止账号：清空登录计时锚点，下次登录重新开始计时（自动刷新 Code 不走这里）
+        if (typeof store.clearAccountLogin === 'function') {
+            store.clearAccountLogin(key);
+        }
+        return { ok: true, key, pending };
+    }
+
+    /** 等 Worker 从 workers 表里消失；超时返回 false，不抛错 */
+    function waitForWorkerGone(key, waitMs) {
+        const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
+        return new Promise(resolve => {
+            const check = () => {
+                if (!workers[key]) return resolve(true);
+                if (Date.now() >= deadline) return resolve(false);
+                setTimeout(check, 100);
+            };
+            check();
+        });
     }
 
     return {
@@ -212,6 +251,7 @@ function createDataProvider(deps) {
         getDiamondBalance: (ref) => callWorkerApi(resolveAccountId(ref), 'getDiamondBalance'),
         getSeeds: (ref) => callWorkerApi(resolveAccountId(ref), 'getSeeds'),
         getBag,
+        getLocalDiagnosticCounts: () => ({ pendingReadRequests: pendingReadRequests.size }),
         getBagSeeds: (ref) => callWorkerApi(resolveAccountId(ref), 'getBagSeeds'),
         getDogSkillGiftStatus: (ref) => callWorkerApi(resolveAccountId(ref), 'getDogSkillGiftStatus'),
         claimDogSkillGifts: (ref) => callWorkerApi(resolveAccountId(ref), 'claimDogSkillGifts'),
@@ -223,17 +263,27 @@ function createDataProvider(deps) {
         getProtectLogs: (ref) => callWorkerApi(resolveAccountId(ref), 'getProtectLogs'),
         runPetAutoFeed: (ref) => callWorkerApi(resolveAccountId(ref), 'runPetAutoFeed'),
         getPetAutoFeedState: (ref) => callWorkerApi(resolveAccountId(ref), 'getPetAutoFeedState'),
-        doFarmOp: (ref, op) => callWorkerApi(resolveAccountId(ref), 'doFarmOp', op),
+        doFarmOp: (ref, op, landId) => landId === undefined
+            ? callWorkerApi(resolveAccountId(ref), 'doFarmOp', op)
+            : callWorkerApi(resolveAccountId(ref), 'doFarmOp', op, landId),
         buyFertilizer: (ref, type, count) => callWorkerApi(resolveAccountId(ref), 'buyFertilizer', type, count),
         checkAndBuyFertilizer: (ref, opts) => callWorkerApi(resolveAccountId(ref), 'checkAndBuyFertilizer', opts),
         fertilizeLand: (ref, landId) => callWorkerApi(resolveAccountId(ref), 'fertilizeLand', landId),
         removePlant: (ref, landId) => callWorkerApi(resolveAccountId(ref), 'removePlant', landId),
         removeAllPlants: (ref) => callWorkerApi(resolveAccountId(ref), 'removeAllPlants'),
+        redeemGiftCode: (ref, code) => callWorkerApi(resolveAccountId(ref), 'redeemGiftCode', code),
+        getRareShop: (ref) => callWorkerReadOnce(`rare-shop:${resolveAccountId(ref)}`, resolveAccountId(ref), 'getRareShop'),
+        purchaseRareShop: (ref, input) => callWorkerApi(resolveAccountId(ref), 'purchaseRareShop', input || {}),
+        getCloseFriends: (ref, options) => callWorkerApi(resolveAccountId(ref), 'getCloseFriends', options || {}),
+        operateCloseFriend: (ref, action, input) => callWorkerApi(resolveAccountId(ref), 'operateCloseFriend', action, input || {}),
+        getFarmInteractionItems: (ref, input) => callWorkerApi(resolveAccountId(ref), 'getFarmInteractionItems', input || {}),
+        operateFarmInteractionItem: (ref, action, input) => callWorkerApi(resolveAccountId(ref), 'operateFarmInteractionItem', action, input || {}),
         getShopInfo: (ref, shopId) => callWorkerApi(resolveAccountId(ref), 'getShopInfo', shopId),
-        buyGoods: (ref, shopId, goodsId, count) => callWorkerApi(resolveAccountId(ref), 'buyGoods', shopId, goodsId, count),
+        buyGoods: (ref, goodsId, count, price) => callWorkerApi(resolveAccountId(ref), 'buyGoods', goodsId, count, price),
         doAnalytics: (ref, days) => callWorkerApi(resolveAccountId(ref), 'getAnalytics', days),
 
         // ========== Friend API ==========
+        getFriendOptions: (ref, force = false) => callWorkerApi(resolveAccountId(ref), 'getFriendOptions', force),
         getFriends: (ref, force = false) => callWorkerApi(resolveAccountId(ref), 'getFriends', force,
             force ? FRIEND_TIMEOUT : undefined),
         clearFriendsCache: (ref) => callWorkerApi(resolveAccountId(ref), 'clearFriendsCache'),
@@ -263,7 +313,7 @@ function createDataProvider(deps) {
 
         // ========== Mall ==========
         getMallGoods: (ref) => callWorkerApi(resolveAccountId(ref), 'getMallGoods'),
-        buyMallGoods: (ref, goodsId, count) => callWorkerApi(resolveAccountId(ref), 'buyMallGoods', goodsId, count),
+        buyMallGoods: (ref, goodsId, count, options) => callWorkerApi(resolveAccountId(ref), 'buyMallGoods', goodsId, count, options),
         getMysteryShop: (ref) => callWorkerApi(resolveAccountId(ref), 'getMysteryShop'),
         buyMysteryShopGoods: (ref, npcId) => callWorkerApi(resolveAccountId(ref), 'buyMysteryShopGoods', npcId),
         abandonMysteryShop: (ref) => callWorkerApi(resolveAccountId(ref), 'abandonMysteryShop'),
@@ -298,6 +348,8 @@ function createDataProvider(deps) {
         milkTeaRecords: (ref, kind, params) => callWorkerApi(resolveAccountId(ref), 'milkTeaRecords', kind, params || {}),
         getMugeActivity: ref => callWorkerApi(resolveAccountId(ref), 'getMugeActivity'),
         operateMugeActivity: (ref, action, params) => callWorkerApi(resolveAccountId(ref), 'operateMugeActivity', action, params || {}),
+        getSweetPotatoActivity: ref => callWorkerApi(resolveAccountId(ref), 'getSweetPotatoActivity'),
+        operateSweetPotato: (ref, action, params) => callWorkerApi(resolveAccountId(ref), 'operateSweetPotato', action, params || {}),
         getPetDiaryActivity: (ref) => callWorkerApi(resolveAccountId(ref), 'getPetDiaryActivity'),
         getPetDiary: (ref) => callWorkerApi(resolveAccountId(ref), 'getPetDiary'),
         operatePetDiary: (ref, action, params) => callWorkerApi(resolveAccountId(ref), 'operatePetDiary', action, params || {}),
@@ -350,12 +402,15 @@ function createDataProvider(deps) {
         saveSettings: async (ref, settings) => {
             const id = resolveAccountId(ref);
             if (!id) throw new Error('Missing x-account-id');
-            const s = settings && typeof settings === 'object' ? settings : {};
+            const { normalizeMobileSettings } = require('../controllers/mobile-settings');
+            const s = normalizeMobileSettings(settings, store, id);
             const patch = {
                 plantingStrategy: s.plantingStrategy !== undefined ? s.plantingStrategy : s.strategy,
                 prioritize2x2Crops: s.prioritize2x2Crops,
                 prioritizeGrowthTasks: s.prioritizeGrowthTasks,
                 intervals: s.intervals,
+                automation: s.automation,
+                sweetPotatoAutomation: s.sweetPotatoAutomation,
                 friendQuietHours: s.friendQuietHours,
                 autoCodeRefresh: s.autoCodeRefresh,
                 fertilizerBuyOrganicCount: s.fertilizerBuyOrganicCount,
@@ -378,6 +433,9 @@ function createDataProvider(deps) {
             }
             return {
                 strategy: store.getPlantingStrategy(id),
+                plantingStrategy: store.getPlantingStrategy(id),
+                automation: store.getAutomation(id),
+                sweetPotatoAutomation: store.getConfigSnapshot(id).sweetPotatoAutomation,
                 prioritize2x2Crops: store.getPrioritize2x2Crops(id),
                 prioritizeGrowthTasks: store.getPrioritizeGrowthTasks(id),
                 intervals: store.getIntervals(id),
@@ -453,13 +511,22 @@ function createDataProvider(deps) {
             const validityMs = validityHours * 3600 * 1000;
             data.accounts.forEach(acc => {
                 const worker = workers[acc.id];
-                acc.running = !!worker;
-                acc.online = !!(worker && worker.status && worker.status.connection
-                    && worker.status.connection.connected);
+                const connected = worker?.status?.connection?.connected;
+                acc.online = !!worker && !worker.stopping && connected === true;
+                acc.running = acc.online;
+                acc.workerAlive = !!worker;
+                acc.connectionState = !worker ? 'offline' : worker.stopping ? 'stopping'
+                    : acc.online ? 'online' : worker.connectionState || (connected === false ? 'offline' : 'connecting');
+                acc.connecting = acc.connectionState === 'connecting';
+                acc.reconnecting = acc.connectionState === 'reconnecting';
                 acc.hasWxCredential = acc.platform === 'wx' && !!acc.loginBuffer;
                 delete acc.loginBuffer;
                 delete acc.refreshtoken;
                 delete acc.accesstoken;
+                delete acc.qqFriendOpenIds;
+                delete acc.friendOpenIdsError;
+                delete acc.qqFriendImportResult;
+                delete acc.napcatChannelId;
                 acc.credentialValidityHours = validityHours;
                 const credentialUpdatedAt = Number(acc.credentialUpdatedAt) || 0;
                 const createdAt = Number(acc.createdAt) || 0;
@@ -480,6 +547,7 @@ function createDataProvider(deps) {
             const id = resolveAccountId(ref);
             const account = findAccount(id || ref);
             if (!account) return false;
+            if (typeof deps.assertAccountStartAllowed === 'function') deps.assertAccountStartAllowed(account);
             if (typeof scheduleAutoCodeRefresh === 'function') scheduleAutoCodeRefresh(account.id);
             // 手动启动 QQ 账号必然要重新扫码/填 Code，按用户约定从这次登录重新计时
             if (account.platform !== 'wx' && typeof store.clearAccountLogin === 'function') {
@@ -489,28 +557,33 @@ function createDataProvider(deps) {
                 const refreshed = await refreshAccountCode(account.id, 'manual_start');
                 if (refreshed) return true;
             }
-            startWorker(account);
-            return true;
+            return (await startWorker(account)) !== false;
         },
 
         stopAccount: (ref) => {
-            const id = resolveAccountId(ref);
-            const account = findAccount(id || ref);
-            if (!account) return false;
-            if (id) stopWorker(id);
-            // 用户手动停止账号：清空登录计时锚点，下次登录重新开始计时（自动刷新 Code 不走这里）
-            if (typeof store.clearAccountLogin === 'function') {
-                store.clearAccountLogin(id || account.id);
+            const result = stopAccountNow(ref);
+            if (result.pending) Promise.resolve(result.pending).catch(() => {});
+            return result.ok;
+        },
+
+        stopAccountAsync: async (ref, { waitMs = 8000 } = {}) => {
+            const result = stopAccountNow(ref);
+            if (!result.ok) return false;
+            // 托管模式要等宿主会话真的关掉；非托管要等 1s 强杀兜底走完
+            if (result.pending) await result.pending;
+            if (!await waitForWorkerGone(result.key, waitMs)) {
+                throw new Error('账号停止超时，Worker 仍未退出，请检查运行日志');
             }
             return true;
         },
 
-        restartAccount: (ref) => {
+        restartAccount: async (ref) => {
             const id = resolveAccountId(ref);
             const account = findAccount(id || ref);
             if (!account) return false;
-            restartWorker(account);
-            return true;
+            if (typeof deps.assertAccountStartAllowed === 'function') deps.assertAccountStartAllowed(account);
+            if (typeof scheduleAutoCodeRefresh === 'function') scheduleAutoCodeRefresh(account.id);
+            return (await restartWorker(account)) !== false;
         },
 
         isAccountRunning: (ref) => {
